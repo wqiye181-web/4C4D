@@ -157,8 +157,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 Ll1 = l1_loss(image, gt_image)
                 Lssim = 1.0 - fast_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
                 loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * Lssim
-                if render_pkg.get("decay_smooth_loss") is not None:
-                    loss = loss + opt.lambda_decay_smooth * render_pkg["decay_smooth_loss"]
+                Ldecay_smooth = render_pkg.get("decay_smooth_loss")
+                if Ldecay_smooth is None:
+                    Ldecay_smooth = torch.zeros((), device=loss.device)
+                loss = loss + opt.lambda_decay_smooth * Ldecay_smooth
                     
                 loss = loss / batch_size
                 loss.backward()
@@ -203,7 +205,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             
             if iteration % 100 == 0:
                 iter_end.record()
-            loss_dict = {"Ll1": Ll1, "Lssim": Lssim}
+            loss_dict = {"Ll1": Ll1, "Lssim": Lssim, "Ldecay_smooth": Ldecay_smooth}
 
             with torch.no_grad():
                 if iteration % 10 == 0:

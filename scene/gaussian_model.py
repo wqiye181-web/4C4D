@@ -309,7 +309,8 @@ class GaussianModel:
             )
             cell_velocity = current_xyz.new_zeros((counts.shape[0], 3))
             cell_velocity = cell_velocity.index_add(0, inverse, velocity)
-            cell_velocity = cell_velocity / counts.to(velocity.dtype)[inverse, None]
+            cell_velocity = cell_velocity / counts.to(velocity.dtype)[:, None]
+            cell_velocity = cell_velocity[inverse]
             divergence = torch.linalg.norm(velocity - cell_velocity, dim=1, keepdim=True)
             divergence = divergence / (
                 speed
