@@ -12,6 +12,12 @@
 import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["TORCH_USE_CUDA_DSA"] = "1"
+try:
+    import resource
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(_hard, 65536), _hard))
+except (ImportError, OSError, ValueError):
+    pass
 import random
 import torch
 from torch import nn
@@ -118,10 +124,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         print("\nUsing DataLoader for training dataset")
     else:
         print("\nNot using DataLoader for training dataset")
-    # Keep image decoding in the main process. Pinned-memory multiprocessing
-    # queues exhaust the server's per-process file descriptor limit after a
-    # few hundred iterations. DataLoader still pins the returned CPU batch.
-    num_workers = 0
+    num_workers = args.num_workers if dataset.dataloader else 0
     training_dataloader = DataLoader(
         training_dataset,
         batch_size=batch_size,
@@ -132,7 +135,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         pin_memory=torch.cuda.is_available(),
         persistent_workers=False,
         prefetch_factor=2 if num_workers > 0 else None,
-        timeout=120 if num_workers > 0 else 0,
+        timeout=300 if num_workers > 0 else 0,
     )
     
     img_dir = os.path.join(scene.model_path, "rendered_images")
@@ -433,6 +436,7 @@ if __name__ == "__main__":
     parser.add_argument("--rot_4d", action="store_true")
     parser.add_argument("--force_sh_3d", action="store_true")
     parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--num_workers", type=int, default=12)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--exhaust_test", action="store_true")
     
