@@ -25,9 +25,10 @@ class Coefficient(nn.Module):
     def _calculate_input_dim(self):
         if self.opacity_only:
             return 1  
-        input_dim = 7  # opacity + positions + scales
-        if self.use_4d_features: 
-            input_dim += 2   
+        # opacity (1) + xyz/t (4) + scale xyz/t (4)
+        input_dim = 9
+        if not self.use_4d_features:
+            input_dim -= 2
         return input_dim
     
     def forward(self, opacity, positions=None, scales=None):
