@@ -10,7 +10,7 @@ exhaust_test: False
 training_view: "1,10,13,20"
 testing_view: "0,5,6"
 test_iterations: [30000]
-save_iterations: [7000, 15000, 23000, 30000]
+save_iterations: [30000]
 
 motion_aware: True
 motion_warmup_from: 500
