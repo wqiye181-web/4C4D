@@ -71,7 +71,15 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
             visibility = None
         
         # Apply opacity decay to Gaussians that are visible in current view
-        visible_opacities = pc.opacity_decay(f_min=args.f_min, f_max=args.f_max, mask=visibility)        
+        decay_mode = 'motion' if getattr(args, "motion_aware", False) else 'net'
+        visible_opacities = pc.opacity_decay(
+            f_min=args.f_min,
+            f_max=args.f_max,
+            mode=decay_mode,
+            mask=visibility,
+            timestamp=viewpoint_camera.timestamp,
+            iteration=iteration,
+        )
         opacity = visible_opacities
 
     # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
@@ -202,4 +210,5 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
             "radii": radii_all,
             "depth": depth,
             "alpha": alpha,
-            "flow": flow}
+            "flow": flow,
+            "decay_smooth_loss": pc.last_decay_smooth_loss}

@@ -29,7 +29,7 @@ import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import DataLoader
-from module import Coefficient
+from module import Coefficient, MotionAwareCoefficient
 
 import imageio
 import math
@@ -55,7 +55,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     tb_writer = prepare_output_and_logger(dataset)
     
     if args.opacity_decay:
-        coefficient = Coefficient().cuda()
+        if args.motion_aware:
+            coefficient = MotionAwareCoefficient(
+                hidden_dim=args.hidden_dim,
+                dropout_rate=args.dropout_rate,
+                voxel_resolution=args.motion_voxel_resolution,
+                motion_warmup_from=args.motion_warmup_from,
+                motion_warmup_iters=args.motion_warmup_iters,
+                smooth_dt=args.decay_smooth_dt,
+                smooth_alpha=args.decay_smooth_alpha,
+            ).cuda()
+        else:
+            coefficient = Coefficient(
+                hidden_dim=args.hidden_dim,
+                dropout_rate=args.dropout_rate,
+            ).cuda()
     else:
         coefficient = None
         
@@ -143,6 +157,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 Ll1 = l1_loss(image, gt_image)
                 Lssim = 1.0 - fast_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
                 loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * Lssim
+                if render_pkg.get("decay_smooth_loss") is not None:
+                    loss = loss + opt.lambda_decay_smooth * render_pkg["decay_smooth_loss"]
                     
                 loss = loss / batch_size
                 loss.backward()
@@ -427,6 +443,14 @@ if __name__ == "__main__":
     parser.add_argument('--time_aware', action="store_true", default=True)
     parser.add_argument("--reset_opacity", action="store_true", default=False)
     parser.add_argument("--add_size_threshold", action="store_true", default=False)
+
+    # Motion-aware spatiotemporal neural decay function.
+    parser.add_argument("--motion_aware", action="store_true", default=False)
+    parser.add_argument("--motion_warmup_from", type=int, default=500)
+    parser.add_argument("--motion_warmup_iters", type=int, default=1500)
+    parser.add_argument("--motion_voxel_resolution", type=int, default=64)
+    parser.add_argument("--decay_smooth_dt", type=float, default=1.0 / 30.0)
+    parser.add_argument("--decay_smooth_alpha", type=float, default=10.0)
     
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)

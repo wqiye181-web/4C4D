@@ -93,6 +93,7 @@ class GaussianModel:
         self.max_sh_degree_t = sh_degree_t
         
         self.coefficient = coefficient
+        self.last_decay_smooth_loss = None
         self.setup_functions()
 
     def capture(self):
@@ -252,6 +253,72 @@ class GaussianModel:
     def get_marginal_t(self, timestamp, scaling_modifier = 1): # Standard
         sigma = self.get_cov_t(scaling_modifier)
         return torch.exp(-0.5*(self.get_t-timestamp)**2/sigma) # / torch.sqrt(2*torch.pi*sigma)
+
+    def get_motion_descriptors(self, timestamp, mask=None):
+        """Return current Gaussian centers, analytic velocities and local divergence.
+
+        All quantities are derived from the 4D Gaussian parameters. The local
+        divergence uses a differentiable velocity aggregation over an adaptive
+        voxel neighborhood, which avoids an external nearest-neighbor dependency.
+        """
+        if mask is not None:
+            mask = mask.reshape(-1).bool()
+            xyz = self._xyz[mask]
+            t = self._t[mask]
+            scaling = self.get_scaling_xyzt[mask]
+            rotation_l = self._rotation[mask]
+            rotation_r = self._rotation_r[mask]
+        else:
+            xyz = self._xyz
+            t = self._t
+            scaling = self.get_scaling_xyzt
+            rotation_l = self._rotation
+            rotation_r = self._rotation_r
+
+        if self.rot_4d:
+            L = build_scaling_rotation_4d(scaling, rotation_l, rotation_r)
+            covariance = L @ L.transpose(1, 2)
+            cov_space_time = covariance[:, :3, 3:4]
+            cov_time = torch.clamp_min(covariance[:, 3:4, 3:4], 1e-8)
+            velocity = (cov_space_time / cov_time).squeeze(-1)
+            delta_t = timestamp - t
+            current_xyz = xyz + velocity * delta_t
+        else:
+            velocity = torch.zeros_like(xyz)
+            delta_t = timestamp - t
+            current_xyz = xyz
+
+        speed = torch.linalg.norm(velocity, dim=1, keepdim=True)
+        divergence = torch.zeros_like(speed)
+
+        if current_xyz.shape[0] > 1:
+            resolution = getattr(self.coefficient, "voxel_resolution", 64)
+            xyz_min = current_xyz.min(dim=0, keepdim=True).values
+            xyz_max = current_xyz.max(dim=0, keepdim=True).values
+            xyz_norm = (current_xyz - xyz_min) / (xyz_max - xyz_min + 1e-6)
+            xyz_bin = torch.clamp(
+                torch.floor(xyz_norm * (resolution - 1)).long(), 0, resolution - 1
+            )
+            cell_code = (
+                xyz_bin[:, 0] * resolution * resolution
+                + xyz_bin[:, 1] * resolution
+                + xyz_bin[:, 2]
+            )
+            _, inverse, counts = torch.unique(
+                cell_code, return_inverse=True, return_counts=True
+            )
+            cell_velocity = current_xyz.new_zeros((counts.shape[0], 3))
+            cell_velocity = cell_velocity.index_add(0, inverse, velocity)
+            cell_velocity = cell_velocity / counts[inverse, None].to(velocity.dtype)
+            divergence = torch.linalg.norm(velocity - cell_velocity, dim=1, keepdim=True)
+            divergence = divergence / (
+                speed
+                + torch.linalg.norm(cell_velocity, dim=1, keepdim=True)
+                + 1e-6
+            )
+
+        delta_t = delta_t / (self.time_duration[1] - self.time_duration[0] + 1e-6)
+        return current_xyz, velocity, torch.cat((delta_t, speed, divergence), dim=1)
     
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_scaling, scaling_modifier, self._rotation)
@@ -581,8 +648,10 @@ class GaussianModel:
                 self._rotation_r = optimizable_tensors['rotation_r']
             self.t_gradient_accum = self.t_gradient_accum[valid_points_mask]
 
-    def opacity_decay(self, f_min=0.99, mode='net', p=2, f_max=1.0, mask=None):
+    def opacity_decay(self, f_min=0.99, mode='net', p=2, f_max=1.0, mask=None,
+                      timestamp=None, iteration=0):
         old_opacity = self.get_opacity
+        self.last_decay_smooth_loss = None
         if mode == 'const':
             curr_opacity = old_opacity * f_min
         elif mode == 'exp_asc': 
@@ -603,6 +672,47 @@ class GaussianModel:
             if self.coefficient is None:
                 raise ValueError("Coefficient is not defined")
             curr_opacity = old_opacity * (f_min + (f_max - f_min) * self.coefficient(old_opacity, self.get_xyzt, self.get_scaling_xyzt))
+        elif mode == 'motion':
+            if self.coefficient is None or not getattr(self.coefficient, "motion_aware", False):
+                raise ValueError("Motion-aware coefficient is not defined")
+            if timestamp is None:
+                raise ValueError("Timestamp is required for motion-aware decay")
+
+            if mask is None:
+                active_mask = torch.ones_like(old_opacity[:, 0], dtype=torch.bool)
+            else:
+                active_mask = mask.reshape(-1).bool()
+
+            active_indices = torch.where(active_mask)[0]
+            if active_indices.numel() == 0:
+                return old_opacity
+            active_opacity = old_opacity[active_indices]
+            active_scales = self.get_scaling_xyzt[active_indices]
+            current_xyz, velocity, motion = self.get_motion_descriptors(
+                timestamp, active_mask
+            )
+
+            motion_gate = self.coefficient.motion_gate(iteration)
+            tau = self.coefficient(
+                active_opacity, current_xyz, active_scales, motion, motion_gate
+            )
+
+            next_xyz = current_xyz + velocity * self.coefficient.smooth_dt
+            next_motion = motion.clone()
+            next_motion[:, 0] += self.coefficient.smooth_dt / (
+                self.time_duration[1] - self.time_duration[0] + 1e-6
+            )
+            tau_next = self.coefficient(
+                active_opacity, next_xyz, active_scales, next_motion, motion_gate
+            )
+            smooth_gate = torch.exp(-self.coefficient.smooth_alpha * motion[:, 2:3])
+            self.last_decay_smooth_loss = (
+                smooth_gate * torch.abs(tau - tau_next)
+            ).mean()
+
+            decay_factor = torch.ones_like(old_opacity)
+            decay_factor = decay_factor.index_copy(0, active_indices, tau)
+            curr_opacity = old_opacity * (f_min + (f_max - f_min) * decay_factor)
         elif mode == 'power_desc': 
             assert p > 0, "p should be greater than 0"
             curr_opacity = old_opacity * (f_min + (f_max - f_min) * ((1 - old_opacity) ** p))
@@ -616,6 +726,8 @@ class GaussianModel:
         if mask is not None: 
             opacity = torch.where(mask, curr_opacity, old_opacity)
             
+        if mode == 'motion':
+            opacity = torch.clamp(opacity, 1e-6, 1.0 - 1e-6)
         self._opacity.data = self.inverse_opacity_activation(opacity)
         return opacity
           
