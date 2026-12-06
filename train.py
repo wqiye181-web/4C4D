@@ -118,7 +118,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         print("\nUsing DataLoader for training dataset")
     else:
         print("\nNot using DataLoader for training dataset")
-    num_workers = 12 if dataset.dataloader else 0
+    num_workers = 4 if dataset.dataloader else 0
     training_dataloader = DataLoader(
         training_dataset,
         batch_size=batch_size,
@@ -127,7 +127,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         collate_fn=lambda x: x,
         drop_last=True,
         pin_memory=torch.cuda.is_available(),
-        persistent_workers=num_workers > 0,
+        persistent_workers=False,
+        prefetch_factor=2 if num_workers > 0 else None,
+        timeout=120 if num_workers > 0 else 0,
     )
     
     img_dir = os.path.join(scene.model_path, "rendered_images")
