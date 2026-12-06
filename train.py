@@ -118,7 +118,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         print("\nUsing DataLoader for training dataset")
     else:
         print("\nNot using DataLoader for training dataset")
-    num_workers = 4 if dataset.dataloader else 0
+    # Keep image decoding in the main process. Pinned-memory multiprocessing
+    # queues exhaust the server's per-process file descriptor limit after a
+    # few hundred iterations. DataLoader still pins the returned CPU batch.
+    num_workers = 0
     training_dataloader = DataLoader(
         training_dataset,
         batch_size=batch_size,
