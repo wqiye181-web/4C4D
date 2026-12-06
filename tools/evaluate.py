@@ -25,9 +25,10 @@ def merge_config(args, config):
             for child_key in host[key].keys():
                 recursive_merge(child_key, host[key])
         else:
-            if not hasattr(args, key):
-                raise KeyError("Config key is not a command-line argument: {}".format(key))
-            setattr(args, key, host[key])
+            # Training-only fields (motion warm-up, DataLoader size, etc.) are
+            # irrelevant after loading the checkpoint.
+            if hasattr(args, key):
+                setattr(args, key, host[key])
 
     for key in config.keys():
         recursive_merge(key, config)
@@ -53,6 +54,7 @@ def main():
     parser.add_argument("--gaussian_dim", type=int, default=4)
     parser.add_argument("--num_pts", type=int, default=300000)
     parser.add_argument("--num_pts_ratio", type=float, default=1.0)
+    parser.add_argument("--max_images", type=int, default=-1)
     parser.add_argument("--save_images", action="store_true")
     args = parser.parse_args()
 
@@ -96,6 +98,8 @@ def main():
     cameras = scene.getTestCameras()
     if len(cameras) == 0:
         raise RuntimeError("No test cameras were selected")
+    if args.max_images > 0:
+        cameras = cameras[: args.max_images]
 
     lpips_model = LPIPS(net_type="alex", version="0.1").cuda().eval()
     image_dir = os.path.join(os.path.dirname(args.output), "renders")
