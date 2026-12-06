@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 class Coefficient(nn.Module):
     
@@ -75,6 +76,9 @@ class MotionAwareCoefficient(nn.Module):
         self.motion_warmup_iters = max(1, motion_warmup_iters)
         self.smooth_dt = smooth_dt
         self.smooth_alpha = smooth_alpha
+        self.autocast_dtype = (
+            torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        )
 
         # opacity(1) + current xyz(3) + scale xyzt(4) + dt/speed/divergence(3)
         self.net = nn.Sequential(
@@ -97,6 +101,13 @@ class MotionAwareCoefficient(nn.Module):
             feature.std(0, keepdim=True, unbiased=False) + 1e-6
         )
 
+    def _forward_mlp(self, inputs):
+        with torch.amp.autocast(
+            device_type="cuda", dtype=self.autocast_dtype, enabled=inputs.is_cuda
+        ):
+            output = checkpoint(self.net, inputs, use_reentrant=False)
+        return output.float()
+
     def forward(self, opacity, positions, scales, motion, motion_scale=1.0):
         opacity = opacity.mul(2).sub(1)
         pos = self._normalize_feature(positions)
@@ -115,4 +126,4 @@ class MotionAwareCoefficient(nn.Module):
         )
         motion = self._normalize_feature(motion) * motion_scale
 
-        return self.net(torch.cat((opacity, pos, sca, motion), dim=1))
+        return self._forward_mlp(torch.cat((opacity, pos, sca, motion), dim=1))

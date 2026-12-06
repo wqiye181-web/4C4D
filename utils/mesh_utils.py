@@ -103,7 +103,7 @@ class GaussianExtractor(object):
         # self.depth_normals = []
         self.viewpoint_stack = []
         # self.flowmaps=[]
-        
+
     @torch.no_grad()
     def reconstruction(self, viewpoint_stack, model_path , stage="validation"):
         """
@@ -423,5 +423,6 @@ class GaussianExtractor(object):
                 json.dump(stats, f, indent=2)
         elif stage == "validation" and len(metrics.get('psnr', [])) == 0:
             print("\nWarning: No valid images for validation metrics!")
+        torch.cuda.empty_cache()
         
         

@@ -19,6 +19,7 @@ from utils.loss_utils import l1_loss #, ssim, msssim
 from gaussian_renderer import render
 import sys
 from scene import Scene, GaussianModel
+from scene.gaussian_model import create_adam_optimizer
 from utils.general_utils import safe_state
 import uuid
 from tqdm import tqdm
@@ -105,7 +106,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if pipe.env_map_res:
         env_map = nn.Parameter(torch.zeros((3,pipe.env_map_res, pipe.env_map_res),
                                            dtype=torch.float, device="cuda").requires_grad_(True))
-        env_map_optimizer = torch.optim.Adam([env_map], lr=opt.feature_lr, eps=1e-15)
+        env_map_optimizer = create_adam_optimizer(
+            [env_map], lr=opt.feature_lr, eps=1e-15
+        )
     else:
         env_map = None
         
@@ -115,8 +118,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         print("\nUsing DataLoader for training dataset")
     else:
         print("\nNot using DataLoader for training dataset")
-    training_dataloader = DataLoader(training_dataset, batch_size=batch_size, shuffle=True, 
-                                     num_workers=12 if dataset.dataloader else 0, collate_fn=lambda x: x, drop_last=True)
+    num_workers = 12 if dataset.dataloader else 0
+    training_dataloader = DataLoader(
+        training_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        collate_fn=lambda x: x,
+        drop_last=True,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=num_workers > 0,
+    )
     
     img_dir = os.path.join(scene.model_path, "rendered_images")
     os.makedirs(img_dir, exist_ok=True)
@@ -146,7 +158,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             
             for batch_idx in range(batch_size):
                 gt_image, viewpoint_cam = batch_data[batch_idx]
-                gt_image = gt_image.cuda()
+                gt_image = gt_image.cuda(non_blocking=True)
                 viewpoint_cam = viewpoint_cam.cuda()
                 
                 render_pkg = render(viewpoint_cam, gaussians, pipe, background, args=args, iteration=iteration)
@@ -268,10 +280,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         prune_only = opt.densify_until_num_points > 0 and gaussians.get_xyz.shape[0] >= opt.densify_until_num_points
                         gaussians.densify_and_prune(opt.densify_grad_threshold, opt.thresh_opa_prune, scene.cameras_extent, 
                                                     size_threshold, opt.densify_grad_t_threshold, prune_only=prune_only)
+                        torch.cuda.empty_cache()
                     
                     if ((iteration % opt.opacity_reset_interval == 0 and not args.opacity_decay) or (
                         dataset.white_background and iteration == opt.densify_from_iter)) and args.reset_opacity:
                         gaussians.reset_opacity()
+                        torch.cuda.empty_cache()
                         
                 # Optimizer step
                 if iteration < opt.iterations:

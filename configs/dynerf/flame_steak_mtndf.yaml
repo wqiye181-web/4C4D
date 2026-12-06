@@ -22,7 +22,7 @@ decay_smooth_alpha: 10.0
 ModelParams:
   sh_degree: 3
   source_path: "data/N3V/flame_steak"
-  model_path: "output/N3V/flame_steak_mtndf_v2"
+  model_path: "output/N3V/flame_steak_mtndf_v3"
   images: "images"
   resolution: 1
   white_background: False
@@ -65,7 +65,7 @@ OptimizationParams:
   densify_until_iter: 15000
   densify_grad_threshold: 0.0002
   densify_grad_t_threshold: 0.000005
-  densify_until_num_points: 3000000
+  densify_until_num_points: 4200000
   final_prune_from_iter: -1
   sh_increase_interval: 1000
   lambda_opa_mask: 0.0

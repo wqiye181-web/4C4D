@@ -11,6 +11,8 @@
 
 import torch
 import numpy as np
+import gc
+import inspect
 from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation, build_rotation_4d, build_scaling_rotation_4d
 from torch import nn
 import os
@@ -22,6 +24,20 @@ from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 from utils.sh_utils import sh_channels_4d
 import math
+
+
+def create_adam_optimizer(parameters, **kwargs):
+    """Use fused Adam when the installed PyTorch/CUDA combination supports it."""
+    supports_fused = (
+        torch.cuda.is_available()
+        and "fused" in inspect.signature(torch.optim.Adam).parameters
+    )
+    if supports_fused:
+        try:
+            return torch.optim.Adam(parameters, fused=True, **kwargs)
+        except (RuntimeError, TypeError):
+            pass
+    return torch.optim.Adam(parameters, **kwargs)
 
 class GaussianModel:
 
@@ -242,17 +258,31 @@ class GaussianModel:
         elif self.gaussian_dim == 4 and self.max_sh_degree_t > 0:
             return (self.max_sh_degree+1)**2 * (self.max_sh_degree_t + 1)
     
-    def get_cov_t(self, scaling_modifier = 1):
+    def get_cov_t(self, scaling_modifier=1, mask=None):
+        scaling = self.get_scaling_xyzt
+        rotation = self._rotation
+        rotation_r = self._rotation_r
+        if mask is not None:
+            scaling = scaling[mask]
+            rotation = rotation[mask]
+            rotation_r = rotation_r[mask]
         if self.rot_4d:
-            L = build_scaling_rotation_4d(scaling_modifier * self.get_scaling_xyzt, self._rotation, self._rotation_r)
+            L = build_scaling_rotation_4d(scaling_modifier * scaling, rotation, rotation_r)
             actual_covariance = L @ L.transpose(1, 2)
             return actual_covariance[:,3,3].unsqueeze(1)
         else:
-            return self.get_scaling_t * scaling_modifier
+            scaling_t = self.get_scaling_t
+            if mask is not None:
+                scaling_t = scaling_t[mask]
+            return scaling_t * scaling_modifier
 
-    def get_marginal_t(self, timestamp, scaling_modifier = 1): # Standard
-        sigma = self.get_cov_t(scaling_modifier)
-        return torch.exp(-0.5*(self.get_t-timestamp)**2/sigma) # / torch.sqrt(2*torch.pi*sigma)
+    def get_marginal_t(self, timestamp, scaling_modifier=1, mask=None):
+        sigma = self.get_cov_t(scaling_modifier, mask=mask)
+        if mask is None:
+            t = self.get_t
+        else:
+            t = self.get_t[mask]
+        return torch.exp(-0.5*(t-timestamp)**2/sigma)
 
     def get_motion_descriptors(self, timestamp, mask=None):
         """Return current Gaussian centers, analytic velocities and local divergence.
@@ -262,18 +292,22 @@ class GaussianModel:
         voxel neighborhood, which avoids an external nearest-neighbor dependency.
         """
         if mask is not None:
-            mask = mask.reshape(-1).bool()
-            xyz = self._xyz[mask]
-            t = self._t[mask]
-            scaling = self.get_scaling_xyzt[mask]
-            rotation_l = self._rotation[mask]
-            rotation_r = self._rotation_r[mask]
+            selector = mask.reshape(-1)
+            if selector.dtype == torch.bool:
+                selector = torch.where(selector)[0]
+            xyz = self._xyz[selector]
+            t = self._t[selector]
+            scaling = self.get_scaling_xyzt[selector]
+            if self.rot_4d:
+                rotation_l = self._rotation[selector]
+                rotation_r = self._rotation_r[selector]
         else:
             xyz = self._xyz
             t = self._t
             scaling = self.get_scaling_xyzt
-            rotation_l = self._rotation
-            rotation_r = self._rotation_r
+            if self.rot_4d:
+                rotation_l = self._rotation
+                rotation_r = self._rotation_r
 
         if self.rot_4d:
             L = build_scaling_rotation_4d(scaling, rotation_l, rotation_r)
@@ -324,11 +358,23 @@ class GaussianModel:
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_scaling, scaling_modifier, self._rotation)
     
-    def get_current_covariance_and_mean_offset(self, scaling_modifier = 1, timestamp = 0.0):
-        return self.covariance_activation(self.get_scaling_xyzt, scaling_modifier, 
-                                                              self._rotation, 
-                                                              self._rotation_r,
-                                                              dt = timestamp - self.get_t)
+    def get_current_covariance_and_mean_offset(self, scaling_modifier=1, timestamp=0.0, mask=None):
+        scaling = self.get_scaling_xyzt
+        rotation = self._rotation
+        rotation_r = self._rotation_r
+        t = self.get_t
+        if mask is not None:
+            scaling = scaling[mask]
+            rotation = rotation[mask]
+            rotation_r = rotation_r[mask]
+            t = t[mask]
+        return self.covariance_activation(
+            scaling,
+            scaling_modifier,
+            rotation,
+            rotation_r,
+            dt=timestamp - t,
+        )
 
     def construct_list_of_attributes(self):
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
@@ -567,10 +613,14 @@ class GaussianModel:
                 l.append({'params': [self._rotation_r], 'lr': training_args.rotation_lr, "name": "rotation_r"})
         
         if self.coefficient is not None:
-            self.coef_optimizer = torch.optim.Adam(self.coefficient.parameters(), lr=training_args.coefficient_lr, eps=1e-15,
-                                                  weight_decay=training_args.coefficient_weight_decay)
+            self.coef_optimizer = create_adam_optimizer(
+                self.coefficient.parameters(),
+                lr=training_args.coefficient_lr,
+                eps=1e-15,
+                weight_decay=training_args.coefficient_weight_decay,
+            )
         
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+        self.optimizer = create_adam_optimizer(l, lr=0.0, eps=1e-15)
         self.xyz_scheduler_args = get_expon_lr_func(lr_init=training_args.position_lr_init*self.spatial_lr_scale,
                                                     lr_final=training_args.position_lr_final*self.spatial_lr_scale,
                                                     lr_delay_mult=training_args.position_lr_delay_mult,
@@ -592,6 +642,9 @@ class GaussianModel:
         opacities_new = inverse_sigmoid(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.01))
         optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
         self._opacity = optimizable_tensors["opacity"]
+        del opacities_new, optimizable_tensors
+        gc.collect()
+        torch.cuda.empty_cache()
 
     def replace_tensor_to_optimizer(self, tensor, name):
         optimizable_tensors = {}
@@ -650,47 +703,29 @@ class GaussianModel:
             self.t_gradient_accum = self.t_gradient_accum[valid_points_mask]
 
     def opacity_decay(self, f_min=0.99, mode='net', p=2, f_max=1.0, mask=None,
-                      timestamp=None, iteration=0):
-        old_opacity = self.get_opacity
+                      timestamp=None, iteration=0, invisible_decay=0.999):
         self.last_decay_smooth_loss = None
-        if mode == 'const':
-            curr_opacity = old_opacity * f_min
-        elif mode == 'exp_asc': 
-            if p != 0: 
-                curr_opacity = old_opacity * (f_min + (f_max - f_min) * (1 - torch.exp(p * old_opacity)) / (1 - math.exp(p))) 
-            else: 
-                curr_opacity = old_opacity * (f_min + (f_max - f_min) * old_opacity)
-        elif mode == 'exp_desc': 
-            if p != 0:
-                curr_opacity = old_opacity * (f_min + (f_max - f_min) * ((torch.exp(-p * old_opacity) - math.exp(-p)) / (1 - math.exp(-p)))) 
-            else:
-                curr_opacity = old_opacity * (f_min + (f_max - f_min) * (1 - old_opacity))
-        elif mode == 'mlp': # [f_min, f_max]
-            if self.coefficient is None:
-                raise ValueError("Coefficient is not defined")
-            curr_opacity = old_opacity * (f_min + (f_max - f_min) * self.coefficient(old_opacity))
-        elif mode == 'net': # [f_min, f_max]
-            if self.coefficient is None:
-                raise ValueError("Coefficient is not defined")
-            curr_opacity = old_opacity * (f_min + (f_max - f_min) * self.coefficient(old_opacity, self.get_xyzt, self.get_scaling_xyzt))
-        elif mode == 'motion':
+        if mode == 'motion':
             if self.coefficient is None or not getattr(self.coefficient, "motion_aware", False):
                 raise ValueError("Motion-aware coefficient is not defined")
             if timestamp is None:
                 raise ValueError("Timestamp is required for motion-aware decay")
 
+            base_opacity = self.opacity_activation(self._opacity.detach())
             if mask is None:
-                active_mask = torch.ones_like(old_opacity[:, 0], dtype=torch.bool)
+                active_mask = torch.ones_like(base_opacity[:, 0], dtype=torch.bool)
             else:
                 active_mask = mask.reshape(-1).bool()
-
             active_indices = torch.where(active_mask)[0]
+
+            opacity = base_opacity * invisible_decay
             if active_indices.numel() == 0:
-                return old_opacity
-            active_opacity = old_opacity[active_indices]
+                return opacity
+
+            active_opacity = self.opacity_activation(self._opacity[active_indices])
             active_scales = self.get_scaling_xyzt[active_indices]
             current_xyz, velocity, motion = self.get_motion_descriptors(
-                timestamp, active_mask
+                timestamp, active_indices
             )
 
             motion_gate = self.coefficient.motion_gate(iteration)
@@ -711,9 +746,40 @@ class GaussianModel:
                 smooth_gate * torch.abs(tau - tau_next)
             ).mean()
 
-            decay_factor = torch.ones_like(old_opacity)
-            decay_factor = decay_factor.index_copy(0, active_indices, tau)
-            curr_opacity = old_opacity * (f_min + (f_max - f_min) * decay_factor)
+            visible_opacity = active_opacity * (
+                f_min + (f_max - f_min) * tau
+            )
+            opacity = opacity.index_copy(0, active_indices, visible_opacity)
+            opacity = torch.clamp(opacity, 1e-6, 1.0 - 1e-6)
+            updated_opacity = base_opacity.index_copy(
+                0, active_indices, visible_opacity.detach()
+            )
+            self._opacity.data = self.inverse_opacity_activation(
+                torch.clamp(updated_opacity, 1e-6, 1.0 - 1e-6)
+            )
+            return opacity
+
+        old_opacity = self.get_opacity
+        if mode == 'const':
+            curr_opacity = old_opacity * f_min
+        elif mode == 'exp_asc':
+            if p != 0:
+                curr_opacity = old_opacity * (f_min + (f_max - f_min) * (1 - torch.exp(p * old_opacity)) / (1 - math.exp(p)))
+            else:
+                curr_opacity = old_opacity * (f_min + (f_max - f_min) * old_opacity)
+        elif mode == 'exp_desc':
+            if p != 0:
+                curr_opacity = old_opacity * (f_min + (f_max - f_min) * ((torch.exp(-p * old_opacity) - math.exp(-p)) / (1 - math.exp(-p))))
+            else:
+                curr_opacity = old_opacity * (f_min + (f_max - f_min) * (1 - old_opacity))
+        elif mode == 'mlp': # [f_min, f_max]
+            if self.coefficient is None:
+                raise ValueError("Coefficient is not defined")
+            curr_opacity = old_opacity * (f_min + (f_max - f_min) * self.coefficient(old_opacity))
+        elif mode == 'net': # [f_min, f_max]
+            if self.coefficient is None:
+                raise ValueError("Coefficient is not defined")
+            curr_opacity = old_opacity * (f_min + (f_max - f_min) * self.coefficient(old_opacity, self.get_xyzt, self.get_scaling_xyzt))
         elif mode == 'power_desc': 
             assert p > 0, "p should be greater than 0"
             curr_opacity = old_opacity * (f_min + (f_max - f_min) * ((1 - old_opacity) ** p))
@@ -727,8 +793,6 @@ class GaussianModel:
         if mask is not None: 
             opacity = torch.where(mask, curr_opacity, old_opacity)
             
-        if mode == 'motion':
-            opacity = torch.clamp(opacity, 1e-6, 1.0 - 1e-6)
         self._opacity.data = self.inverse_opacity_activation(opacity)
         return opacity
           
@@ -877,7 +941,10 @@ class GaussianModel:
             big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
         self.prune_points(prune_mask)
-
+        del prune_mask
+        if not prune_only:
+            del grads, grads_t
+        gc.collect()
         torch.cuda.empty_cache()
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter, avg_t_grad=None):

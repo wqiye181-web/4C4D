@@ -154,6 +154,7 @@ def main():
     with open(args.output, "w") as output_file:
         json.dump(result, output_file, indent=2)
     print(json.dumps(result, indent=2))
+    torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

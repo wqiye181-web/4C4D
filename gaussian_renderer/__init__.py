@@ -56,31 +56,42 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
-    means3D = pc.get_xyz
-    means2D = screenspace_points
-    opacity = pc.get_opacity
-    
+    means3D_all = pc.get_xyz
+    active_mask = None
+
     # opacity decay
     if (args is not None) and args.opacity_decay and (iteration > args.decay_from_iter):
         if args.time_aware:
-            space_visibility = rasterizer.markVisible(means3D)
-            time_visibility = pc.get_marginal_t(viewpoint_camera.timestamp)[:,0] > 0.05 
-            visibility = space_visibility & time_visibility
-            visibility = visibility.view(-1, 1)
+            with torch.no_grad():
+                space_visibility = rasterizer.markVisible(means3D_all)
+                time_visibility = (
+                    pc.get_marginal_t(viewpoint_camera.timestamp)[:, 0] > 0.05
+                )
+                active_mask = space_visibility & time_visibility
         else:
-            visibility = None
+            active_mask = None
         
         # Apply opacity decay to Gaussians that are visible in current view
         decay_mode = 'motion' if getattr(args, "motion_aware", False) else 'net'
-        visible_opacities = pc.opacity_decay(
+        opacity = pc.opacity_decay(
             f_min=args.f_min,
             f_max=args.f_max,
             mode=decay_mode,
-            mask=visibility,
+            mask=active_mask,
             timestamp=viewpoint_camera.timestamp,
             iteration=iteration,
+            invisible_decay=0.999,
         )
-        opacity = visible_opacities
+    else:
+        opacity = pc.get_opacity
+
+    if active_mask is not None:
+        means3D = means3D_all[active_mask]
+        means2D = screenspace_points[active_mask]
+        opacity = opacity[active_mask]
+    else:
+        means3D = means3D_all
+        means2D = screenspace_points
 
     # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
     # scaling / rotation by the rasterizer.
@@ -92,21 +103,35 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
     cov3D_precomp = None
     if pipe.compute_cov3D_python:
         if pc.rot_4d:
-            cov3D_precomp, delta_mean = pc.get_current_covariance_and_mean_offset(scaling_modifier, viewpoint_camera.timestamp)
+            cov3D_precomp, delta_mean = pc.get_current_covariance_and_mean_offset(
+                scaling_modifier, viewpoint_camera.timestamp, mask=active_mask
+            )
             means3D = means3D + delta_mean
         else:
             cov3D_precomp = pc.get_covariance(scaling_modifier)
+            if active_mask is not None:
+                cov3D_precomp = cov3D_precomp[active_mask]
         if pc.gaussian_dim == 4:
-            marginal_t = pc.get_marginal_t(viewpoint_camera.timestamp)
+            marginal_t = pc.get_marginal_t(
+                viewpoint_camera.timestamp, mask=active_mask
+            )
             opacity = opacity * marginal_t
     else:
         scales = pc.get_scaling
         rotations = pc.get_rotation
+        if active_mask is not None:
+            scales = scales[active_mask]
+            rotations = rotations[active_mask]
         if pc.gaussian_dim == 4:
             scales_t = pc.get_scaling_t
             ts = pc.get_t
+            if active_mask is not None:
+                scales_t = scales_t[active_mask]
+                ts = ts[active_mask]
             if pc.rot_4d:
                 rotations_r = pc.get_rotation_r
+                if active_mask is not None:
+                    rotations_r = rotations_r[active_mask]
 
     # If precomputed colors are provided, use them. Otherwise, if it is desired to precompute colors
     # from SHs in Python, do it. If not, then SH -> RGB conversion will be done by rasterizer.
@@ -115,54 +140,38 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
     if override_color is None:
         if pipe.convert_SHs_python:
             shs_view = pc.get_features.transpose(1, 2).view(-1, 3, pc.get_max_sh_channels)
+            if active_mask is not None:
+                shs_view = shs_view[active_mask]
             if pipe.compute_cov3D_python:
-                dir_pp = (means3D - viewpoint_camera.camera_center.repeat(pc.get_features.shape[0], 1)).detach()
+                dir_pp = (means3D - viewpoint_camera.camera_center.repeat(means3D.shape[0], 1)).detach()
             else:
-                _, delta_mean = pc.get_current_covariance_and_mean_offset(scaling_modifier, viewpoint_camera.timestamp)
-                dir_pp = ((means3D + delta_mean) - viewpoint_camera.camera_center.repeat(pc.get_features.shape[0], 1)).detach()
+                _, delta_mean = pc.get_current_covariance_and_mean_offset(
+                    scaling_modifier, viewpoint_camera.timestamp, mask=active_mask
+                )
+                dir_pp = ((means3D + delta_mean) - viewpoint_camera.camera_center.repeat(means3D.shape[0], 1)).detach()
             dir_pp_normalized = dir_pp/dir_pp.norm(dim=1, keepdim=True)
             if pc.gaussian_dim == 3 or pc.force_sh_3d:
                 sh2rgb = eval_sh(pc.active_sh_degree, shs_view, dir_pp_normalized)
             elif pc.gaussian_dim == 4:
                 dir_t = (pc.get_t - viewpoint_camera.timestamp).detach()
+                if active_mask is not None:
+                    dir_t = dir_t[active_mask]
                 sh2rgb = eval_shfs_4d(pc.active_sh_degree, pc.active_sh_degree_t, shs_view, dir_pp_normalized, dir_t, pc.time_duration[1] - pc.time_duration[0])
             colors_precomp = torch.clamp_min(sh2rgb + 0.5, 0.0)
         else:
             shs = pc.get_features
+            if active_mask is not None:
+                shs = shs[active_mask]
             if pc.gaussian_dim == 4 and ts is None:
                 ts = pc.get_t
+                if active_mask is not None:
+                    ts = ts[active_mask]
     else:
         colors_precomp = override_color
+        if active_mask is not None and colors_precomp is not None:
+            colors_precomp = colors_precomp[active_mask]
     
-    flow_2d = torch.zeros_like(pc.get_xyz[:,:2])
-    
-    # Prefilter
-    if pipe.compute_cov3D_python and pc.gaussian_dim == 4:
-        mask = marginal_t[:,0] > 0.05
-        if means2D is not None:
-            means2D = means2D[mask]
-        if means3D is not None:
-            means3D = means3D[mask]
-        if ts is not None:
-            ts = ts[mask]
-        if shs is not None:
-            shs = shs[mask]
-        if colors_precomp is not None:
-            colors_precomp = colors_precomp[mask]
-        if opacity is not None:
-            opacity = opacity[mask]
-        if scales is not None:
-            scales = scales[mask]
-        if scales_t is not None:
-            scales_t = scales_t[mask]
-        if rotations is not None:
-            rotations = rotations[mask]
-        if rotations_r is not None:
-            rotations_r = rotations_r[mask]
-        if cov3D_precomp is not None:
-            cov3D_precomp = cov3D_precomp[mask]
-        if flow_2d is not None:
-            flow_2d = flow_2d[mask]
+    flow_2d = torch.zeros_like(means3D[:, :2])
     
     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
     rendered_image, radii, depth, alpha, flow, covs_com = rasterizer(
@@ -194,9 +203,9 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
         # mask2 = (0 < xyz_inter[...,0]) & (xyz_inter[...,1] > 0) # & (xyz_inter[...,2] > -19)
         rendered_image = rendered_image + (1 - alpha) * bg_color_from_envmap # * mask2[None]
     
-    if pipe.compute_cov3D_python and pc.gaussian_dim == 4:
-        radii_all = radii.new_zeros(mask.shape)
-        radii_all[mask] = radii
+    if active_mask is not None:
+        radii_all = radii.new_zeros(means3D_all.shape[0])
+        radii_all[active_mask] = radii
     else:
         radii_all = radii
         
