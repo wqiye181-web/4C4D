@@ -7,7 +7,7 @@ from argparse import ArgumentParser, Namespace
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import torch
-from fused_ssim import fused_ssim
+from skimage.metrics import structural_similarity
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from tqdm import tqdm
@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--num_pts_ratio", type=float, default=1.0)
     parser.add_argument("--max_images", type=int, default=-1)
     parser.add_argument("--save_images", action="store_true")
+    parser.add_argument("--skip_dssim", action="store_true")
     args = parser.parse_args()
 
     config = OmegaConf.load(args.config)
@@ -110,9 +111,11 @@ def main():
     image_dir = os.path.join(os.path.dirname(args.output), "renders")
     if args.save_images:
         os.makedirs(image_dir, exist_ok=True)
+    manifest = []
 
     values_psnr = []
-    values_ssim = []
+    values_dssim1 = []
+    values_dssim2 = []
     values_lpips = []
     started = time.time()
     torch.cuda.reset_peak_memory_stats()
@@ -131,9 +134,19 @@ def main():
             if lpips_model is None:
                 lpips_model = LPIPS(net_type="alex", version="0.1").cuda().eval()
             values_psnr.append(psnr(gt_image.unsqueeze(0), rendered.unsqueeze(0)).mean())
-            values_ssim.append(
-                fused_ssim(gt_image.unsqueeze(0), rendered.unsqueeze(0)).mean()
-            )
+            if not args.skip_dssim:
+                rendered_np = rendered.permute(1, 2, 0).cpu().numpy()
+                gt_np = gt_image.permute(1, 2, 0).cpu().numpy()
+                values_dssim1.append(
+                    (1.0 - structural_similarity(
+                        rendered_np, gt_np, data_range=1.0, channel_axis=-1
+                    )) / 2.0
+                )
+                values_dssim2.append(
+                    (1.0 - structural_similarity(
+                        rendered_np, gt_np, data_range=2.0, channel_axis=-1
+                    )) / 2.0
+                )
             values_lpips.append(
                 lpips_model(gt_image.unsqueeze(0), rendered.unsqueeze(0)).mean()
             )
@@ -144,13 +157,22 @@ def main():
 
                 image = (rendered.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
                 name = "{:05d}_{}.png".format(index, camera.image_name)
-                Image.fromarray(image).save(os.path.join(image_dir, name))
+                render_path = os.path.join(image_dir, name)
+                Image.fromarray(image).save(render_path, compress_level=1)
+                manifest.append(
+                    {"render": render_path, "ground_truth": camera.image_path}
+                )
 
     result = {
         "checkpoint_iteration": int(iteration),
         "num_images": len(values_psnr),
         "PSNR": torch.stack(values_psnr).mean().item(),
-        "SSIM": torch.stack(values_ssim).mean().item(),
+        "DSSIM1": (
+            float(torch.tensor(values_dssim1).mean()) if values_dssim1 else None
+        ),
+        "DSSIM2": (
+            float(torch.tensor(values_dssim2).mean()) if values_dssim2 else None
+        ),
         "LPIPS": torch.stack(values_lpips).mean().item(),
         "render_time_sec": time.time() - started,
         "peak_gpu_memory_mib": torch.cuda.max_memory_allocated() / (1024 ** 2),
@@ -160,6 +182,9 @@ def main():
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     with open(args.output, "w") as output_file:
         json.dump(result, output_file, indent=2)
+    if args.save_images:
+        with open(os.path.join(os.path.dirname(args.output), "metric_manifest.json"), "w") as manifest_file:
+            json.dump(manifest, manifest_file)
     print(json.dumps(result, indent=2))
     torch.cuda.empty_cache()
 
