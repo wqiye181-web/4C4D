@@ -312,7 +312,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         
                 # Save chkpnt
                 if (iteration in testing_iterations):
-                    if test_psnr >= best_psnr:
+                    if test_psnr >= best_psnr and iteration not in saving_iterations:
                         best_psnr = test_psnr
                         print("\n[ITER {}] Saving best checkpoint".format(iteration))
                         torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt_best.pth")
