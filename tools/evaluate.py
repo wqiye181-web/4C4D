@@ -52,6 +52,9 @@ def main():
     parser.add_argument("--training_view", type=str, default="1,10,13,20")
     parser.add_argument("--testing_view", type=str, default="0,5,6")
     parser.add_argument("--gaussian_dim", type=int, default=4)
+    parser.add_argument("--time_duration", nargs=2, type=float, default=[0.0, 10.0])
+    parser.add_argument("--rot_4d", action="store_true", default=False)
+    parser.add_argument("--force_sh_3d", action="store_true", default=False)
     parser.add_argument("--num_pts", type=int, default=300000)
     parser.add_argument("--num_pts_ratio", type=float, default=1.0)
     parser.add_argument("--max_images", type=int, default=-1)
@@ -92,16 +95,18 @@ def main():
         testing_view=args.testing_view,
     )
 
-    model_params, iteration = torch.load(args.checkpoint, map_location="cpu")
+    model_params, iteration = torch.load(args.checkpoint, map_location="cuda")
     gaussians.restore(model_params, None)
+    del model_params
+    torch.cuda.empty_cache()
 
     cameras = scene.getTestCameras()
     if len(cameras) == 0:
         raise RuntimeError("No test cameras were selected")
     if args.max_images > 0:
-        cameras = cameras[: args.max_images]
+        cameras.viewpoint_stack = cameras.viewpoint_stack[: args.max_images]
 
-    lpips_model = LPIPS(net_type="alex", version="0.1").cuda().eval()
+    lpips_model = None
     image_dir = os.path.join(os.path.dirname(args.output), "renders")
     if args.save_images:
         os.makedirs(image_dir, exist_ok=True)
@@ -123,6 +128,8 @@ def main():
             )
             gt_image = torch.clamp(gt_image, 0.0, 1.0)
 
+            if lpips_model is None:
+                lpips_model = LPIPS(net_type="alex", version="0.1").cuda().eval()
             values_psnr.append(psnr(gt_image.unsqueeze(0), rendered.unsqueeze(0)).mean())
             values_ssim.append(
                 fused_ssim(gt_image.unsqueeze(0), rendered.unsqueeze(0)).mean()
