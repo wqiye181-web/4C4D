@@ -181,7 +181,7 @@ def process_camera_info(cam_infos_unsorted, path, reading_dir, max_workers=8):
     
     print("Scanning images...")
     for img in sorted(os.listdir(full_dir)):
-        if not img.endswith('.png'):
+        if not img.lower().endswith(('.png', '.jpg', '.jpeg')):
             continue
         cam_name = img.split('_')[0]  # e.g., cam00 from cam00_0000.png
         max_timestamp = max(max_timestamp, int(img.split('.')[0][-4:]))
