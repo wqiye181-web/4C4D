@@ -220,4 +220,8 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
             "depth": depth,
             "alpha": alpha,
             "flow": flow,
-            "decay_smooth_loss": pc.last_decay_smooth_loss}
+            "decay_smooth_loss": pc.last_decay_smooth_loss,
+            "active_indices": (
+                torch.where(active_mask)[0] if active_mask is not None else None
+            ),
+            "uandf_metrics": pc.last_uandf_metrics}

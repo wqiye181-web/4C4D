@@ -23,6 +23,11 @@ from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 from utils.sh_utils import sh_channels_4d
+from utils.motion_utils import (
+    projected_pixel_coordinates,
+    rigid_motion_descriptors,
+    sample_image_bilinear,
+)
 import math
 
 
@@ -110,11 +115,17 @@ class GaussianModel:
         
         self.coefficient = coefficient
         self.last_decay_smooth_loss = None
+        self.last_uandf_metrics = None
+        self.last_active_indices = None
+        self.last_current_xyz = None
+        self.last_velocity = None
+        self._uandf_state_initialized = False
+        self._uandf_camera_groups = {}
         self.setup_functions()
 
     def capture(self):
         if self.gaussian_dim == 3:
-            return (
+            model_args = (
                 self.active_sh_degree,
                 self._xyz,
                 self._features_dc,
@@ -130,8 +141,9 @@ class GaussianModel:
                 self.spatial_lr_scale,
                 None if self.coefficient is None else self.coefficient.state_dict(),
             )
+            return model_args
         elif self.gaussian_dim == 4:
-            return (
+            model_args = (
                 self.active_sh_degree,
                 self._xyz,
                 self._features_dc,
@@ -154,8 +166,11 @@ class GaussianModel:
                 self.active_sh_degree_t,
                 None if self.coefficient is None else self.coefficient.state_dict(),
             )
+            return self._append_uandf_state(model_args)
     
     def restore(self, model_args, training_args):
+        model_args = list(model_args)
+        uandf_state = model_args[21] if len(model_args) > 21 else None
         if self.gaussian_dim == 3:
             (self.active_sh_degree, 
             self._xyz, 
@@ -170,7 +185,7 @@ class GaussianModel:
             opt_dict, 
             coef_opt_dict,
             self.spatial_lr_scale,
-            coefficient_dict) = model_args
+            coefficient_dict) = model_args[:14]
         elif self.gaussian_dim == 4:
             (self.active_sh_degree, 
             self._xyz, 
@@ -192,7 +207,7 @@ class GaussianModel:
             self.rot_4d,
             self.env_map,
             self.active_sh_degree_t,
-            coefficient_dict) = model_args
+            coefficient_dict) = model_args[:21]
             
         if training_args is not None:
             self.training_setup(training_args)
@@ -206,6 +221,12 @@ class GaussianModel:
                 
             if self.coef_optimizer is not None:
                 self.coef_optimizer.load_state_dict(coef_opt_dict)
+        elif coefficient_dict is not None and self.coefficient is not None:
+            self.coefficient.load_state_dict(coefficient_dict)
+
+        self._ensure_uandf_state(self.get_xyz.shape[0])
+        if uandf_state is not None and self._uandf_state_initialized:
+            self._load_uandf_state(uandf_state)
 
     @property
     def get_scaling(self):
@@ -322,38 +343,386 @@ class GaussianModel:
             delta_t = timestamp - t
             current_xyz = xyz
 
-        speed = torch.linalg.norm(velocity, dim=1, keepdim=True)
-        divergence = torch.zeros_like(speed)
+        use_rkd = bool(getattr(self.coefficient, "use_rkd", False))
+        if use_rkd:
+            motion = rigid_motion_descriptors(
+                current_xyz,
+                velocity,
+                k=getattr(self.coefficient, "rkd_knn_k", 8),
+                resolution=getattr(self.coefficient, "voxel_resolution", 64),
+                window=getattr(self.coefficient, "rkd_knn_window", 32),
+                query_chunk=getattr(self.coefficient, "rkd_query_chunk", 8192),
+                regularization=getattr(
+                    self.coefficient, "rkd_regularization", 1e-4
+                ),
+            )
+        else:
+            speed = torch.linalg.norm(velocity, dim=1, keepdim=True)
+            divergence = torch.zeros_like(speed)
 
-        if current_xyz.shape[0] > 1:
-            resolution = getattr(self.coefficient, "voxel_resolution", 64)
-            xyz_min = current_xyz.min(dim=0, keepdim=True).values
-            xyz_max = current_xyz.max(dim=0, keepdim=True).values
-            xyz_norm = (current_xyz - xyz_min) / (xyz_max - xyz_min + 1e-6)
-            xyz_bin = torch.clamp(
-                torch.floor(xyz_norm * (resolution - 1)).long(), 0, resolution - 1
-            )
-            cell_code = (
-                xyz_bin[:, 0] * resolution * resolution
-                + xyz_bin[:, 1] * resolution
-                + xyz_bin[:, 2]
-            )
-            _, inverse, counts = torch.unique(
-                cell_code, return_inverse=True, return_counts=True
-            )
-            cell_velocity = current_xyz.new_zeros((counts.shape[0], 3))
-            cell_velocity = cell_velocity.index_add(0, inverse, velocity)
-            cell_velocity = cell_velocity / counts.to(velocity.dtype)[:, None]
-            cell_velocity = cell_velocity[inverse]
-            divergence = torch.linalg.norm(velocity - cell_velocity, dim=1, keepdim=True)
-            divergence = divergence / (
-                speed
-                + torch.linalg.norm(cell_velocity, dim=1, keepdim=True)
-                + 1e-6
-            )
+            if current_xyz.shape[0] > 1:
+                resolution = getattr(self.coefficient, "voxel_resolution", 64)
+                xyz_min = current_xyz.min(dim=0, keepdim=True).values
+                xyz_max = current_xyz.max(dim=0, keepdim=True).values
+                xyz_norm = (current_xyz - xyz_min) / (xyz_max - xyz_min + 1e-6)
+                xyz_bin = torch.clamp(
+                    torch.floor(xyz_norm * (resolution - 1)).long(),
+                    0,
+                    resolution - 1,
+                )
+                cell_code = (
+                    xyz_bin[:, 0] * resolution * resolution
+                    + xyz_bin[:, 1] * resolution
+                    + xyz_bin[:, 2]
+                )
+                _, inverse, counts = torch.unique(
+                    cell_code, return_inverse=True, return_counts=True
+                )
+                cell_velocity = current_xyz.new_zeros((counts.shape[0], 3))
+                cell_velocity = cell_velocity.index_add(0, inverse, velocity)
+                cell_velocity = cell_velocity / counts.to(velocity.dtype)[:, None]
+                cell_velocity = cell_velocity[inverse]
+                divergence = torch.linalg.norm(
+                    velocity - cell_velocity, dim=1, keepdim=True
+                )
+                divergence = divergence / (
+                    speed
+                    + torch.linalg.norm(cell_velocity, dim=1, keepdim=True)
+                    + 1e-6
+                )
+            motion = torch.cat((speed, divergence), dim=1)
 
         delta_t = delta_t / (self.time_duration[1] - self.time_duration[0] + 1e-6)
-        return current_xyz, velocity, torch.cat((delta_t, speed, divergence), dim=1)
+        motion = torch.cat((delta_t, motion), dim=1)
+        self.last_uandf_nonrigid = motion[:, 3:4] if use_rkd else motion[:, 2:3]
+        return current_xyz, velocity, motion
+
+    def uandf_enabled(self):
+        return self.coefficient is not None and bool(
+            getattr(self.coefficient, "use_uandf", False)
+        )
+
+    def configure_ua_cameras(self, cameras):
+        if not self.uandf_enabled():
+            return
+        groups = {}
+        for camera in cameras:
+            key = round(float(camera.timestamp), 6)
+            groups.setdefault(key, []).append(
+                {
+                    "full_proj_transform": camera.full_proj_transform.detach().to(
+                        self._xyz.device
+                    ),
+                    "width": camera.image_width,
+                    "height": camera.image_height,
+                }
+            )
+        self._uandf_camera_groups = groups
+
+    def _ensure_uandf_state(self, num_points):
+        if not self.uandf_enabled():
+            return
+        num_points = int(num_points)
+        if (
+            self._uandf_state_initialized
+            and self._uandf_velocity_ema.shape[0] == num_points
+        ):
+            return
+        device = self._xyz.device
+        self._uandf_velocity_ema = torch.zeros(
+            (num_points, 3), dtype=torch.float16, device=device
+        )
+        self._uandf_velocity_ema_sq = torch.zeros(
+            (num_points, 3), dtype=torch.float16, device=device
+        )
+        self._uandf_photo_residual_ema = torch.full(
+            (num_points, 1),
+            float(getattr(self.coefficient, "photo_residual_init", 0.01)),
+            dtype=torch.float16,
+            device=device,
+        )
+        self._uandf_visibility_support = torch.full(
+            (num_points, 1),
+            float(getattr(self.coefficient, "visibility_support_init", 0.75)),
+            dtype=torch.float16,
+            device=device,
+        )
+        self._uandf_initialized = torch.zeros(
+            (num_points, 1), dtype=torch.bool, device=device
+        )
+        self._uandf_state_initialized = True
+
+    def _append_uandf_state(self, model_args):
+        if not self.uandf_enabled():
+            return model_args
+        state = {}
+        if self._uandf_state_initialized:
+            state = {
+                "velocity_ema": self._uandf_velocity_ema,
+                "velocity_ema_sq": self._uandf_velocity_ema_sq,
+                "photo_residual_ema": self._uandf_photo_residual_ema,
+                "visibility_support": self._uandf_visibility_support,
+                "initialized": self._uandf_initialized,
+            }
+        return tuple(model_args) + (state,)
+
+    def _load_uandf_state(self, state):
+        if not state or not self._uandf_state_initialized:
+            return
+        with torch.no_grad():
+            self._uandf_velocity_ema.copy_(
+                state["velocity_ema"].to(
+                    self._uandf_velocity_ema.device,
+                    self._uandf_velocity_ema.dtype,
+                )
+            )
+            self._uandf_velocity_ema_sq.copy_(
+                state["velocity_ema_sq"].to(
+                    self._uandf_velocity_ema_sq.device,
+                    self._uandf_velocity_ema_sq.dtype,
+                )
+            )
+            self._uandf_photo_residual_ema.copy_(
+                state["photo_residual_ema"].to(
+                    self._uandf_photo_residual_ema.device,
+                    self._uandf_photo_residual_ema.dtype,
+                )
+            )
+            self._uandf_visibility_support.copy_(
+                state["visibility_support"].to(
+                    self._uandf_visibility_support.device,
+                    self._uandf_visibility_support.dtype,
+                )
+            )
+            self._uandf_initialized.copy_(
+                state["initialized"].to(
+                    self._uandf_initialized.device,
+                    self._uandf_initialized.dtype,
+                )
+            )
+
+    def _extend_uandf_state(self, parent_indices=None):
+        if not self._uandf_state_initialized:
+            return
+        old_size = self._uandf_velocity_ema.shape[0]
+        new_size = self._xyz.shape[0]
+        if new_size <= old_size:
+            return
+        count = new_size - old_size
+        with torch.no_grad():
+            if parent_indices is None:
+                parent_indices = torch.zeros(
+                    count, dtype=torch.long, device=self._xyz.device
+                )
+                valid = torch.zeros_like(parent_indices, dtype=torch.bool)
+            else:
+                parent_indices = parent_indices.to(
+                    self._xyz.device, dtype=torch.long
+                )
+                valid = torch.ones_like(parent_indices, dtype=torch.bool)
+
+            def extend(buffer, default):
+                copied = buffer[parent_indices].clone()
+                if not valid.all():
+                    copied[~valid] = default
+                return torch.cat((buffer, copied), dim=0)
+
+            self._uandf_velocity_ema = extend(
+                self._uandf_velocity_ema, 0.0
+            )
+            self._uandf_velocity_ema_sq = extend(
+                self._uandf_velocity_ema_sq, 0.0
+            )
+            self._uandf_photo_residual_ema = extend(
+                self._uandf_photo_residual_ema,
+                float(getattr(self.coefficient, "photo_residual_init", 0.01)),
+            )
+            self._uandf_visibility_support = extend(
+                self._uandf_visibility_support,
+                float(getattr(self.coefficient, "visibility_support_init", 0.75)),
+            )
+            self._uandf_initialized = extend(
+                self._uandf_initialized, False
+            )
+
+    def _prune_uandf_state(self, keep_mask):
+        if not self._uandf_state_initialized:
+            return
+        self._uandf_velocity_ema = self._uandf_velocity_ema[keep_mask]
+        self._uandf_velocity_ema_sq = self._uandf_velocity_ema_sq[keep_mask]
+        self._uandf_photo_residual_ema = self._uandf_photo_residual_ema[keep_mask]
+        self._uandf_visibility_support = self._uandf_visibility_support[keep_mask]
+        self._uandf_initialized = self._uandf_initialized[keep_mask]
+
+    @torch.no_grad()
+    def get_uandf_confidence(self, indices, iteration):
+        if not self.uandf_enabled():
+            return None, {}
+        indices = indices.reshape(-1).long()
+        self._ensure_uandf_state(self.get_xyz.shape[0])
+        if indices.numel() == 0:
+            empty = self.get_xyz.new_ones((0, 1))
+            return empty, {
+                "confidence_raw": empty,
+                "visibility": empty,
+                "stability": empty,
+                "photometric": empty,
+                "uandf_gate": empty,
+            }
+
+        visibility = self._uandf_visibility_support[indices].float().clamp(0, 1)
+        photo_residual = self._uandf_photo_residual_ema[indices].float()
+        velocity_mean = self._uandf_velocity_ema[indices].float()
+        velocity_sq = self._uandf_velocity_ema_sq[indices].float()
+        velocity_var = (
+            velocity_sq - velocity_mean.pow(2)
+        ).clamp_min(0.0)
+        velocity_std = torch.linalg.norm(
+            torch.sqrt(velocity_var), dim=1, keepdim=True
+        )
+        mean_speed = torch.linalg.norm(velocity_mean, dim=1, keepdim=True)
+
+        visibility_floor = float(
+            getattr(self.coefficient, "uandf_visibility_floor", 0.05)
+        )
+        photo_gamma = float(
+            getattr(self.coefficient, "uandf_photo_gamma", 10.0)
+        )
+        stability_gamma = float(
+            getattr(self.coefficient, "uandf_stability_gamma", 1.0)
+        )
+        stability_deadzone = float(
+            getattr(self.coefficient, "uandf_stability_deadzone", 0.05)
+        )
+        speed_floor = float(
+            getattr(self.coefficient, "uandf_speed_floor", 1e-3)
+        )
+
+        visibility_score = visibility_floor + (1.0 - visibility_floor) * visibility
+        photometric_score = torch.exp(
+            -photo_gamma * photo_residual
+        ).clamp(0.0, 1.0)
+        relative_drift = velocity_std / (mean_speed + speed_floor)
+        stability_score = torch.exp(
+            -stability_gamma
+            * torch.clamp_min(relative_drift - stability_deadzone, 0.0)
+        ).clamp(0.0, 1.0)
+        confidence = (
+            visibility_score * photometric_score * stability_score
+        ).clamp_min(1e-8).pow(1.0 / 3.0)
+        gate = float(self.coefficient.uandf_gate(iteration))
+        effective = confidence * gate
+        factors = {
+            "confidence_raw": confidence,
+            "visibility": visibility_score,
+            "stability": stability_score,
+            "photometric": photometric_score,
+            "uandf_gate": torch.full_like(confidence, gate),
+        }
+        return effective, factors
+
+    @torch.no_grad()
+    def update_uandf_statistics(
+        self,
+        active_indices,
+        rendered_image,
+        ground_truth,
+        viewpoint_camera,
+    ):
+        if not self.uandf_enabled() or active_indices is None:
+            return
+        active_indices = active_indices.reshape(-1).long()
+        if active_indices.numel() == 0 or self.last_current_xyz is None:
+            return
+        self._ensure_uandf_state(self.get_xyz.shape[0])
+        current_xyz = self.last_current_xyz.detach()
+        velocity = self.last_velocity.detach()
+
+        timestamp_key = round(float(viewpoint_camera.timestamp), 6)
+        cameras = self._uandf_camera_groups.get(timestamp_key)
+        if not cameras:
+            cameras = [
+                {
+                    "full_proj_transform": viewpoint_camera.full_proj_transform.detach(),
+                    "width": viewpoint_camera.image_width,
+                    "height": viewpoint_camera.image_height,
+                }
+            ]
+
+        temporal = self.get_marginal_t(
+            viewpoint_camera.timestamp
+        )[active_indices]
+        opacity = self.get_opacity[active_indices]
+        alpha = opacity * temporal
+        visible_votes = torch.zeros(
+            (active_indices.numel(), 1),
+            dtype=torch.float32,
+            device=current_xyz.device,
+        )
+        visibility_threshold = float(
+            getattr(self.coefficient, "uandf_visibility_threshold", 0.01)
+        )
+        for camera in cameras:
+            camera_view = type(
+                "ProjectionCamera",
+                (),
+                {
+                    "full_proj_transform": camera["full_proj_transform"],
+                    "image_width": camera["width"],
+                    "image_height": camera["height"],
+                },
+            )()
+            _, valid = projected_pixel_coordinates(current_xyz, camera_view)
+            visible_votes += (
+                valid[:, None] & (alpha > visibility_threshold)
+            ).float()
+        visibility_support = visible_votes / float(len(cameras))
+
+        residual = (
+            rendered_image.detach().float()
+            - ground_truth.detach().float()
+        ).abs().mean(dim=0, keepdim=True)
+        pixels, pixel_valid = projected_pixel_coordinates(
+            current_xyz, viewpoint_camera
+        )
+        sampled_residual, sample_valid = sample_image_bilinear(
+            residual, pixels, pixel_valid
+        )
+        photometric_valid = pixel_valid & sample_valid
+
+        ema = float(getattr(self.coefficient, "uncertainty_ema", 0.9))
+        initialized = self._uandf_initialized[active_indices]
+
+        old_mean = self._uandf_velocity_ema[active_indices].float()
+        new_mean = ema * old_mean + (1.0 - ema) * velocity
+        new_mean = torch.where(initialized, new_mean, velocity)
+
+        old_sq = self._uandf_velocity_ema_sq[active_indices].float()
+        new_sq = ema * old_sq + (1.0 - ema) * velocity.pow(2)
+        new_sq = torch.where(initialized, new_sq, velocity.pow(2))
+
+        old_photo = self._uandf_photo_residual_ema[active_indices].float()
+        update = photometric_valid[:, None]
+        new_photo = ema * old_photo + (1.0 - ema) * sampled_residual[:, None]
+        new_photo = torch.where(
+            update, torch.where(initialized, new_photo, sampled_residual[:, None]), old_photo
+        )
+
+        old_visibility = self._uandf_visibility_support[active_indices].float()
+        new_visibility = (
+            ema * old_visibility + (1.0 - ema) * visibility_support
+        )
+        new_visibility = torch.where(
+            initialized, new_visibility, visibility_support
+        )
+
+        self._uandf_velocity_ema[active_indices] = new_mean.to(torch.float16)
+        self._uandf_velocity_ema_sq[active_indices] = new_sq.to(torch.float16)
+        self._uandf_photo_residual_ema[active_indices] = new_photo.to(torch.float16)
+        self._uandf_visibility_support[active_indices] = new_visibility.to(
+            torch.float16
+        )
+        self._uandf_initialized[active_indices] = True
     
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_scaling, scaling_modifier, self._rotation)
@@ -625,6 +994,7 @@ class GaussianModel:
                                                     lr_final=training_args.position_lr_final*self.spatial_lr_scale,
                                                     lr_delay_mult=training_args.position_lr_delay_mult,
                                                     max_steps=training_args.position_lr_max_steps)
+        self._ensure_uandf_state(self.get_xyz.shape[0])
 
     def update_learning_rate(self, iteration):
         ''' Learning rate scheduling per step '''
@@ -701,6 +1071,7 @@ class GaussianModel:
             if self.rot_4d:
                 self._rotation_r = optimizable_tensors['rotation_r']
             self.t_gradient_accum = self.t_gradient_accum[valid_points_mask]
+        self._prune_uandf_state(valid_points_mask)
 
     def opacity_decay(self, f_min=0.99, mode='net', p=2, f_max=1.0, mask=None,
                       timestamp=None, iteration=0, invisible_decay=0.999):
@@ -727,10 +1098,24 @@ class GaussianModel:
             current_xyz, velocity, motion = self.get_motion_descriptors(
                 timestamp, active_indices
             )
+            self.last_active_indices = active_indices.detach()
+            self.last_current_xyz = current_xyz.detach()
+            self.last_velocity = velocity.detach()
 
             motion_gate = self.coefficient.motion_gate(iteration)
+            confidence, confidence_factors = self.get_uandf_confidence(
+                active_indices, iteration
+            )
+            coefficient_kwargs = {}
+            if confidence is not None:
+                coefficient_kwargs["confidence"] = confidence
             tau = self.coefficient(
-                active_opacity, current_xyz, active_scales, motion, motion_gate
+                active_opacity,
+                current_xyz,
+                active_scales,
+                motion,
+                motion_gate,
+                **coefficient_kwargs,
             )
 
             next_xyz = current_xyz + velocity * self.coefficient.smooth_dt
@@ -739,12 +1124,47 @@ class GaussianModel:
                 self.time_duration[1] - self.time_duration[0] + 1e-6
             )
             tau_next = self.coefficient(
-                active_opacity, next_xyz, active_scales, next_motion, motion_gate
+                active_opacity,
+                next_xyz,
+                active_scales,
+                next_motion,
+                motion_gate,
+                **coefficient_kwargs,
             )
-            smooth_gate = torch.exp(-self.coefficient.smooth_alpha * motion[:, 2:3])
+            nonrigid = (
+                motion[:, 3:4]
+                if getattr(self.coefficient, "use_rkd", False)
+                else motion[:, 2:3]
+            )
+            smooth_gate = torch.exp(
+                -self.coefficient.smooth_alpha * nonrigid
+            )
+            if confidence is not None:
+                smooth_gate = smooth_gate * confidence
             self.last_decay_smooth_loss = (
                 smooth_gate * torch.abs(tau - tau_next)
             ).mean()
+
+            with torch.no_grad():
+                if confidence is None:
+                    self.last_uandf_metrics = None
+                else:
+                    self.last_uandf_metrics = {
+                        key: value.detach()
+                        for key, value in confidence_factors.items()
+                    }
+                    self.last_uandf_metrics.update(
+                        {
+                            "nonrigid": nonrigid.detach(),
+                            "tau": tau.detach(),
+                            "smooth_gate": smooth_gate.detach(),
+                        }
+                    )
+                    branch_stats = getattr(
+                        self.coefficient, "last_branch_stats", None
+                    )
+                    if branch_stats:
+                        self.last_uandf_metrics.update(branch_stats)
 
             visible_opacity = active_opacity * (
                 f_min + (f_max - f_min) * tau
@@ -824,7 +1244,7 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r, uandf_parent_indices=None):
         d = {"xyz": new_xyz,
             "f_dc": new_features_dc,
             "f_rest": new_features_rest,
@@ -855,6 +1275,7 @@ class GaussianModel:
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        self._extend_uandf_state(uandf_parent_indices)
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, grads_t, grad_t_threshold, N=2):
         n_init_points = self.get_xyz.shape[0]
@@ -898,7 +1319,8 @@ class GaussianModel:
             new_scaling_t = self.scaling_inverse_activation(self.get_scaling_t[selected_pts_mask].repeat(N,1) / (0.8*N))
             new_rotation_r = self._rotation_r[selected_pts_mask].repeat(N,1)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r)
+        split_parent_indices = torch.where(selected_pts_mask)[0].repeat(N)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r, split_parent_indices)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
@@ -926,7 +1348,8 @@ class GaussianModel:
             if self.rot_4d:
                 new_rotation_r = self._rotation_r[selected_pts_mask]
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r)
+        clone_parent_indices = torch.where(selected_pts_mask)[0]
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r, clone_parent_indices)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, max_grad_t=None, prune_only=False):
         if not prune_only:

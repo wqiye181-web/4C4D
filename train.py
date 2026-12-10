@@ -19,6 +19,8 @@ try:
 except (ImportError, OSError, ValueError):
     pass
 import random
+import json
+import time
 import torch
 from torch import nn
 from utils.loss_utils import l1_loss #, ssim, msssim
@@ -36,7 +38,7 @@ import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import DataLoader
-from module import Coefficient, MotionAwareCoefficient
+from module import Coefficient, MotionAwareCoefficient, ReliableMotionAwareCoefficient
 
 import imageio
 import math
@@ -54,16 +56,20 @@ from datetime import datetime
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, debug_from,
              gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size):
     
-
+    training_wall_start = time.perf_counter()
+    torch.cuda.reset_peak_memory_stats()
     if dataset.frame_ratio > 1:
         time_duration = [time_duration[0] / dataset.frame_ratio,  time_duration[1] / dataset.frame_ratio]
     
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     
+    if (args.use_rkd or args.use_uandf) and not args.motion_aware:
+        raise ValueError("RKD and UA-NDF require --motion_aware")
+
     if args.opacity_decay:
         if args.motion_aware:
-            coefficient = MotionAwareCoefficient(
+            coefficient_kwargs = dict(
                 hidden_dim=args.hidden_dim,
                 dropout_rate=args.dropout_rate,
                 voxel_resolution=args.motion_voxel_resolution,
@@ -71,7 +77,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 motion_warmup_iters=args.motion_warmup_iters,
                 smooth_dt=args.decay_smooth_dt,
                 smooth_alpha=args.decay_smooth_alpha,
-            ).cuda()
+                use_rkd=args.use_rkd,
+                rkd_knn_k=args.rkd_knn_k,
+                rkd_knn_window=args.rkd_knn_window,
+                rkd_query_chunk=args.rkd_query_chunk,
+                rkd_regularization=args.rkd_regularization,
+            )
+            if args.use_uandf:
+                coefficient = ReliableMotionAwareCoefficient(
+                    **coefficient_kwargs,
+                    uandf_warmup_from=args.uandf_warmup_from,
+                    uandf_warmup_iters=args.uandf_warmup_iters,
+                    uncertainty_ema=args.uandf_ema,
+                ).cuda()
+            else:
+                coefficient = MotionAwareCoefficient(**coefficient_kwargs).cuda()
         else:
             coefficient = Coefficient(
                 hidden_dim=args.hidden_dim,
@@ -79,6 +99,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             ).cuda()
     else:
         coefficient = None
+
+    if coefficient is not None:
+        coefficient.photo_residual_init = args.uandf_photo_init
+        coefficient.visibility_support_init = args.uandf_visibility_init
+        coefficient.uandf_visibility_floor = args.uandf_visibility_floor
+        coefficient.uandf_visibility_threshold = args.uandf_visibility_threshold
+        coefficient.uandf_photo_gamma = args.uandf_photo_gamma
+        coefficient.uandf_stability_gamma = args.uandf_stability_gamma
+        coefficient.uandf_stability_deadzone = args.uandf_stability_deadzone
+        coefficient.uandf_speed_floor = args.uandf_speed_floor
         
     gaussians = GaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, 
                               rot_4d=rot_4d, force_sh_3d=force_sh_3d, sh_degree_t=2 if pipe.eval_shfs_4d else 0, coefficient=coefficient)
@@ -122,6 +152,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         
     gaussians.env_map = env_map
     training_dataset = scene.getTrainCameras()
+    gaussians.configure_ua_cameras(training_dataset.viewpoint_stack)
+    telemetry_path = os.path.join(scene.model_path, "runtime_telemetry.jsonl")
     if dataset.dataloader:
         print("\nUsing DataLoader for training dataset")
     else:
@@ -186,6 +218,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     
                 loss = loss / batch_size
                 loss.backward()
+                if gaussians.uandf_enabled():
+                    gaussians.update_uandf_statistics(
+                        render_pkg.get("active_indices"),
+                        image,
+                        gt_image,
+                        viewpoint_cam,
+                    )
                 
                 batch_point_grad.append(torch.norm(viewspace_point_tensor.grad[:,:2], dim=-1))
                 batch_radii.append(radii)
@@ -230,6 +269,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             loss_dict = {"Ll1": Ll1, "Lssim": Lssim, "Ldecay_smooth": Ldecay_smooth}
 
             with torch.no_grad():
+                if iteration % 100 == 0:
+                    telemetry = {
+                        "iteration": iteration,
+                        "loss": float(loss.item()),
+                        "Ll1": float(Ll1.item()),
+                        "Lssim": float(Lssim.item()),
+                        "Ldecay_smooth": float(Ldecay_smooth.item()),
+                        "num_gaussians": int(gaussians.get_xyz.shape[0]),
+                        "peak_gpu_memory_mib": float(
+                            torch.cuda.max_memory_allocated() / (1024 ** 2)
+                        ),
+                    }
+                    if gaussians.last_uandf_metrics:
+                        telemetry["reliability"] = {
+                            key: float(value.detach().float().mean().item())
+                            for key, value in gaussians.last_uandf_metrics.items()
+                            if value.numel() > 0
+                        }
+                    with open(telemetry_path, "a") as telemetry_file:
+                        telemetry_file.write(json.dumps(telemetry) + "\n")
+
                 if iteration % 10 == 0:
                     psnr_for_log = psnr(image, gt_image).mean().double()
                     # Progress bar
@@ -251,6 +311,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         if opt.__dict__[lambda_name] > 0:
                             ema_loss = vars()[f"ema_{lambda_name.replace('lambda_', '')}_for_log"]
                             postfix[lambda_name.replace("lambda_", "L")] = f"{ema_loss:.{4}f}"
+                    if gaussians.last_uandf_metrics:
+                        postfix["conf"] = (
+                            f"{gaussians.last_uandf_metrics['confidence_raw'].mean().item():.3f}"
+                        )
+                        postfix["nonrigid"] = (
+                            f"{gaussians.last_uandf_metrics['nonrigid'].mean().item():.3f}"
+                        )
 
                     progress_bar.set_postfix(postfix)
                     progress_bar.update(10)
@@ -321,6 +388,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if (iteration in saving_iterations):
                     print("\n[ITER {}] Saving Gaussians".format(iteration))
                     scene.save(iteration)
+
+    torch.cuda.synchronize()
+    training_summary = {
+        "training_time_sec": time.perf_counter() - training_wall_start,
+        "peak_gpu_memory_mib": float(
+            torch.cuda.max_memory_allocated() / (1024 ** 2)
+        ),
+        "num_gaussians": int(gaussians.get_xyz.shape[0]),
+        "iterations": int(opt.iterations),
+        "use_rkd": bool(args.use_rkd),
+        "use_uandf": bool(args.use_uandf),
+    }
+    if gaussians.last_uandf_metrics:
+        training_summary["final_reliability_means"] = {
+            key: float(value.detach().float().mean().item())
+            for key, value in gaussians.last_uandf_metrics.items()
+            if value.numel() > 0
+        }
+    with open(os.path.join(scene.model_path, "training_summary.json"), "w") as summary_file:
+        json.dump(training_summary, summary_file, indent=2)
         
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -352,6 +439,12 @@ def training_report(tb_writer, iteration, Ll1, Lssim, loss, l1_loss, elapsed, te
         tb_writer.add_scalar('iter_time', elapsed, iteration)
         tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
+        if scene.gaussians.last_uandf_metrics:
+            for name, values in scene.gaussians.last_uandf_metrics.items():
+                if values.numel() > 0:
+                    tb_writer.add_histogram(
+                        f"rmtndf/{name}", values.detach().float(), iteration
+                    )
 
     psnr_test_iter = 0.0
     # Report test and samples of training set
@@ -478,6 +571,23 @@ if __name__ == "__main__":
     parser.add_argument("--motion_voxel_resolution", type=int, default=64)
     parser.add_argument("--decay_smooth_dt", type=float, default=1.0 / 30.0)
     parser.add_argument("--decay_smooth_alpha", type=float, default=10.0)
+    parser.add_argument("--use_rkd", action="store_true", default=False)
+    parser.add_argument("--use_uandf", action="store_true", default=False)
+    parser.add_argument("--rkd_knn_k", type=int, default=8)
+    parser.add_argument("--rkd_knn_window", type=int, default=32)
+    parser.add_argument("--rkd_query_chunk", type=int, default=8192)
+    parser.add_argument("--rkd_regularization", type=float, default=1e-4)
+    parser.add_argument("--uandf_warmup_from", type=int, default=500)
+    parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
+    parser.add_argument("--uandf_ema", type=float, default=0.9)
+    parser.add_argument("--uandf_photo_gamma", type=float, default=10.0)
+    parser.add_argument("--uandf_photo_init", type=float, default=0.01)
+    parser.add_argument("--uandf_visibility_init", type=float, default=0.75)
+    parser.add_argument("--uandf_visibility_floor", type=float, default=0.05)
+    parser.add_argument("--uandf_visibility_threshold", type=float, default=0.01)
+    parser.add_argument("--uandf_stability_gamma", type=float, default=1.0)
+    parser.add_argument("--uandf_stability_deadzone", type=float, default=0.05)
+    parser.add_argument("--uandf_speed_floor", type=float, default=1e-3)
     
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)

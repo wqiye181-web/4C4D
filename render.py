@@ -29,6 +29,7 @@ from omegaconf.dictconfig import DictConfig
 from utils.mesh_utils import GaussianExtractor
 from utils.render_utils import generate_path, create_videos
 import time
+from module import Coefficient, MotionAwareCoefficient, ReliableMotionAwareCoefficient
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -37,12 +38,52 @@ except ImportError:
 
 def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot_4d, force_sh_3d,
                num_pts, num_pts_ratio, traj='ellipse', scale_factor=1.0, training_view=None, validate=False, testing_view=None,
-               total_frames=300, fix_time=False, selected_frame=-1):
+               total_frames=300, fix_time=False, selected_frame=-1, decay_args=None):
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
 
+    coefficient = None
+    if decay_args is not None and decay_args.opacity_decay:
+        coefficient_kwargs = dict(
+            hidden_dim=decay_args.hidden_dim,
+            dropout_rate=decay_args.dropout_rate,
+            voxel_resolution=decay_args.motion_voxel_resolution,
+            motion_warmup_from=decay_args.motion_warmup_from,
+            motion_warmup_iters=decay_args.motion_warmup_iters,
+            smooth_dt=decay_args.decay_smooth_dt,
+            smooth_alpha=decay_args.decay_smooth_alpha,
+            use_rkd=decay_args.use_rkd,
+            rkd_knn_k=decay_args.rkd_knn_k,
+            rkd_knn_window=decay_args.rkd_knn_window,
+            rkd_query_chunk=decay_args.rkd_query_chunk,
+            rkd_regularization=decay_args.rkd_regularization,
+        )
+        if decay_args.use_uandf:
+            coefficient = ReliableMotionAwareCoefficient(
+                **coefficient_kwargs,
+                uandf_warmup_from=decay_args.uandf_warmup_from,
+                uandf_warmup_iters=decay_args.uandf_warmup_iters,
+                uncertainty_ema=decay_args.uandf_ema,
+            ).cuda()
+        elif decay_args.motion_aware:
+            coefficient = MotionAwareCoefficient(**coefficient_kwargs).cuda()
+        else:
+            coefficient = Coefficient(
+                hidden_dim=decay_args.hidden_dim,
+                dropout_rate=decay_args.dropout_rate,
+            ).cuda()
+        coefficient.photo_residual_init = decay_args.uandf_photo_init
+        coefficient.visibility_support_init = decay_args.uandf_visibility_init
+        coefficient.uandf_visibility_floor = decay_args.uandf_visibility_floor
+        coefficient.uandf_visibility_threshold = decay_args.uandf_visibility_threshold
+        coefficient.uandf_photo_gamma = decay_args.uandf_photo_gamma
+        coefficient.uandf_stability_gamma = decay_args.uandf_stability_gamma
+        coefficient.uandf_stability_deadzone = decay_args.uandf_stability_deadzone
+        coefficient.uandf_speed_floor = decay_args.uandf_speed_floor
+
     gaussians = GaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, 
                               rot_4d=rot_4d, force_sh_3d=force_sh_3d, sh_degree_t=2 if pipe.eval_shfs_4d else 0)
+    gaussians.coefficient = coefficient
 
     assert checkpoint, "No checkpoint provided for validation"
     scene = Scene(dataset, gaussians, shuffle=False, num_pts=num_pts, num_pts_ratio=num_pts_ratio, time_duration=time_duration, 
@@ -57,8 +98,19 @@ def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot
         traj_dir = os.path.join(dataset.model_path, 'traj', "ours_{}".format(first_iter))
         os.makedirs(traj_dir, exist_ok=True)
     gaussians.restore(model_params, None)
+    gaussians.configure_ua_cameras(scene.getTrainCameras().viewpoint_stack)
     print("Restored gaussians from checkpoint: {}".format(checkpoint))
-    gaussExtractor = GaussianExtractor(gaussians, render, pipe, bg_color=bg_color)   
+    gaussExtractor = GaussianExtractor(
+        gaussians,
+        render,
+        pipe,
+        bg_color=bg_color,
+        render_kwargs=(
+            {"args": decay_args, "iteration": first_iter + 1}
+            if decay_args is not None and decay_args.opacity_decay
+            else None
+        ),
+    )
 
     #########    2. Render Trajectory       ############
     if traj:
@@ -134,6 +186,36 @@ if __name__ == "__main__":
     parser.add_argument("--rot_4d", action="store_true")
     parser.add_argument("--force_sh_3d", action="store_true")
     parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--opacity_decay", action="store_true", default=True)
+    parser.add_argument("--f_max", type=float, default=0.998)
+    parser.add_argument("--f_min", type=float, default=0.996)
+    parser.add_argument("--dropout_rate", type=float, default=0.1)
+    parser.add_argument("--hidden_dim", type=int, default=32)
+    parser.add_argument("--decay_from_iter", type=int, default=500)
+    parser.add_argument("--time_aware", action="store_true", default=True)
+    parser.add_argument("--motion_aware", action="store_true", default=False)
+    parser.add_argument("--motion_warmup_from", type=int, default=500)
+    parser.add_argument("--motion_warmup_iters", type=int, default=1500)
+    parser.add_argument("--motion_voxel_resolution", type=int, default=64)
+    parser.add_argument("--decay_smooth_dt", type=float, default=1.0 / 30.0)
+    parser.add_argument("--decay_smooth_alpha", type=float, default=10.0)
+    parser.add_argument("--use_rkd", action="store_true", default=False)
+    parser.add_argument("--use_uandf", action="store_true", default=False)
+    parser.add_argument("--rkd_knn_k", type=int, default=8)
+    parser.add_argument("--rkd_knn_window", type=int, default=32)
+    parser.add_argument("--rkd_query_chunk", type=int, default=8192)
+    parser.add_argument("--rkd_regularization", type=float, default=1e-4)
+    parser.add_argument("--uandf_warmup_from", type=int, default=500)
+    parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
+    parser.add_argument("--uandf_ema", type=float, default=0.9)
+    parser.add_argument("--uandf_photo_gamma", type=float, default=10.0)
+    parser.add_argument("--uandf_photo_init", type=float, default=0.01)
+    parser.add_argument("--uandf_visibility_init", type=float, default=0.75)
+    parser.add_argument("--uandf_visibility_floor", type=float, default=0.05)
+    parser.add_argument("--uandf_visibility_threshold", type=float, default=0.01)
+    parser.add_argument("--uandf_stability_gamma", type=float, default=1.0)
+    parser.add_argument("--uandf_stability_deadzone", type=float, default=0.05)
+    parser.add_argument("--uandf_speed_floor", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=6666)
     parser.add_argument("--exhaust_test", action="store_true")
     parser.add_argument('--total_frames', type=int, default=300)
@@ -196,6 +278,7 @@ if __name__ == "__main__":
     validation(lp.extract(args), name, pp.extract(args), args.start_checkpoint,args.gaussian_dim, 
                    args.time_duration, args.rot_4d, args.force_sh_3d, args.num_pts, args.num_pts_ratio, 
                    traj=args.traj, training_view=args.training_view, scale_factor=args.scale, validate=args.validate, testing_view=args.testing_view,
-                   total_frames=args.total_frames, fix_time=args.fix_time, selected_frame=args.selected_frame)
+                   total_frames=args.total_frames, fix_time=args.fix_time, selected_frame=args.selected_frame,
+                   decay_args=args)
     # All done
     print("\nRendering complete.")

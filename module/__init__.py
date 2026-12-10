@@ -68,21 +68,33 @@ class MotionAwareCoefficient(nn.Module):
         motion_warmup_iters=1500,
         smooth_dt=1.0 / 30.0,
         smooth_alpha=10.0,
+        use_rkd=False,
+        rkd_knn_k=8,
+        rkd_knn_window=32,
+        rkd_query_chunk=8192,
+        rkd_regularization=1e-4,
     ):
         super().__init__()
         self.motion_aware = True
+        self.use_rkd = use_rkd
+        self.use_uandf = False
         self.voxel_resolution = voxel_resolution
         self.motion_warmup_from = motion_warmup_from
         self.motion_warmup_iters = max(1, motion_warmup_iters)
         self.smooth_dt = smooth_dt
         self.smooth_alpha = smooth_alpha
+        self.motion_dim = 4 if use_rkd else 3
+        self.rkd_knn_k = rkd_knn_k
+        self.rkd_knn_window = rkd_knn_window
+        self.rkd_query_chunk = rkd_query_chunk
+        self.rkd_regularization = rkd_regularization
         self.autocast_dtype = (
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         )
 
-        # opacity(1) + current xyz(3) + scale xyzt(4) + dt/speed/divergence(3)
+        # opacity(1) + current xyz(3) + scale xyzt(4) + motion features.
         self.net = nn.Sequential(
-            nn.Linear(11, hidden_dim),
+            nn.Linear(8 + self.motion_dim, hidden_dim),
             nn.ReLU(),
             nn.Dropout(dropout_rate),
             nn.Linear(hidden_dim, 1),
@@ -115,8 +127,25 @@ class MotionAwareCoefficient(nn.Module):
         sca = torch.log(scales + 1e-6)
         sca = self._normalize_feature(sca)
 
-        # Columns are [normalized time offset, log(1 + speed), divergence].
-        motion = torch.cat(
+        motion = self._encode_motion(motion)
+        motion = self._normalize_feature(motion) * motion_scale
+
+        return self._forward_mlp(torch.cat((opacity, pos, sca, motion), dim=1))
+
+    def _encode_motion(self, motion):
+        if self.use_rkd:
+            # Columns: dt, rigid translation speed, rotation strength, residual.
+            return torch.cat(
+                (
+                    motion[:, 0:1],
+                    torch.log1p(torch.clamp_min(motion[:, 1:2], 0.0)),
+                    torch.log1p(torch.clamp_min(motion[:, 2:3], 0.0)),
+                    motion[:, 3:4],
+                ),
+                dim=1,
+            )
+        # Original MT-NDF columns: dt, speed, local velocity divergence.
+        return torch.cat(
             (
                 motion[:, 0:1],
                 torch.log1p(torch.clamp_min(motion[:, 1:2], 0.0)),
@@ -124,6 +153,133 @@ class MotionAwareCoefficient(nn.Module):
             ),
             dim=1,
         )
-        motion = self._normalize_feature(motion) * motion_scale
 
-        return self._forward_mlp(torch.cat((opacity, pos, sca, motion), dim=1))
+
+class ReliableMotionAwareCoefficient(nn.Module):
+    """MT-NDF with RKD features and a confidence-gated base/motion split."""
+
+    def __init__(
+        self,
+        hidden_dim=32,
+        dropout_rate=0.1,
+        voxel_resolution=64,
+        motion_warmup_from=500,
+        motion_warmup_iters=1500,
+        smooth_dt=1.0 / 30.0,
+        smooth_alpha=10.0,
+        use_rkd=False,
+        uandf_warmup_from=500,
+        uandf_warmup_iters=1500,
+        rkd_knn_k=8,
+        rkd_knn_window=32,
+        rkd_query_chunk=8192,
+        rkd_regularization=1e-4,
+        uncertainty_ema=0.9,
+    ):
+        super().__init__()
+        self.motion_aware = True
+        self.use_rkd = use_rkd
+        self.use_uandf = True
+        self.voxel_resolution = voxel_resolution
+        self.motion_warmup_from = motion_warmup_from
+        self.motion_warmup_iters = max(1, motion_warmup_iters)
+        self.smooth_dt = smooth_dt
+        self.smooth_alpha = smooth_alpha
+        self.uandf_warmup_from = uandf_warmup_from
+        self.uandf_warmup_iters = max(1, uandf_warmup_iters)
+        self.motion_dim = 4 if use_rkd else 3
+        self.rkd_knn_k = rkd_knn_k
+        self.rkd_knn_window = rkd_knn_window
+        self.rkd_query_chunk = rkd_query_chunk
+        self.rkd_regularization = rkd_regularization
+        self.uncertainty_ema = uncertainty_ema
+        self.autocast_dtype = (
+            torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        )
+
+        input_dim = 8 + self.motion_dim
+        self.trunk = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout_rate),
+        )
+        self.motion_head = nn.Linear(hidden_dim + self.motion_dim, 1)
+        self.base_head = nn.Linear(hidden_dim, 1)
+
+        # Both paths initially reproduce the same MT-NDF function. The base
+        # path is trained explicitly during confidence warm-up and whenever
+        # confidence is low; the extra motion columns start at zero.
+        with torch.no_grad():
+            self.motion_head.weight[:, :hidden_dim].copy_(self.base_head.weight)
+            self.motion_head.weight[:, hidden_dim:].zero_()
+            self.motion_head.bias.copy_(self.base_head.bias)
+
+        self.last_branch_stats = None
+
+    def motion_gate(self, iteration):
+        return min(
+            max((iteration - self.motion_warmup_from) / self.motion_warmup_iters, 0.0),
+            1.0,
+        )
+
+    def uandf_gate(self, iteration):
+        return min(
+            max((iteration - self.uandf_warmup_from) / self.uandf_warmup_iters, 0.0),
+            1.0,
+        )
+
+    @staticmethod
+    def _normalize_feature(feature):
+        return (feature - feature.mean(0, keepdim=True)) / (
+            feature.std(0, keepdim=True, unbiased=False) + 1e-6
+        )
+
+    def _encode_motion(self, motion):
+        return MotionAwareCoefficient._encode_motion(self, motion)
+
+    def _forward_heads(self, inputs, motion):
+        shared = self.trunk(inputs)
+        motion_logits = self.motion_head(torch.cat((shared, motion), dim=1))
+        base_logits = self.base_head(shared)
+        return torch.sigmoid(motion_logits), torch.sigmoid(base_logits)
+
+    def _forward_mlp(self, inputs, motion):
+        with torch.amp.autocast(
+            device_type="cuda", dtype=self.autocast_dtype, enabled=inputs.is_cuda
+        ):
+            motion_tau, base_tau = checkpoint(
+                self._forward_heads, inputs, motion, use_reentrant=False
+            )
+        return motion_tau.float(), base_tau.float()
+
+    def forward(
+        self,
+        opacity,
+        positions,
+        scales,
+        motion,
+        motion_scale=1.0,
+        confidence=None,
+    ):
+        opacity = opacity.mul(2).sub(1)
+        pos = self._normalize_feature(positions)
+        sca = torch.log(scales + 1e-6)
+        sca = self._normalize_feature(sca)
+        encoded_motion = self._normalize_feature(
+            self._encode_motion(motion)
+        ) * motion_scale
+        inputs = torch.cat((opacity, pos, sca, encoded_motion), dim=1)
+        motion_tau, base_tau = self._forward_mlp(inputs, encoded_motion)
+
+        if confidence is None:
+            confidence = torch.ones_like(motion_tau)
+        confidence = confidence.to(motion_tau.dtype).clamp(0.0, 1.0)
+        tau = (1.0 - confidence) * base_tau + confidence * motion_tau
+        with torch.no_grad():
+            self.last_branch_stats = {
+                "confidence": confidence.detach(),
+                "tau_base": base_tau.detach(),
+                "tau_motion": motion_tau.detach(),
+                "tau": tau.detach(),
+            }
+        return tau

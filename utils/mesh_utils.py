@@ -79,7 +79,7 @@ def to_cam_open3d(viewpoint_stack):
 
 
 class GaussianExtractor(object):
-    def __init__(self, gaussians, render, pipe, bg_color=None):
+    def __init__(self, gaussians, render, pipe, bg_color=None, render_kwargs=None):
         """
         a class that extracts attributes a scene presented by 2DGS
         Usage example:
@@ -91,7 +91,9 @@ class GaussianExtractor(object):
             bg_color = [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
         self.gaussians = gaussians
-        self.render = partial(render, pipe=pipe, bg_color=background)
+        self.render = partial(
+            render, pipe=pipe, bg_color=background, **(render_kwargs or {})
+        )
         self.clean()
 
     @torch.no_grad()
