@@ -63,9 +63,10 @@ def voxel_knn_indices(
         safe_pos = torch.clamp(sorted_pos, 0, n - 1)
         candidates = order[safe_pos]
         candidate_cells = cells[candidates]
+        candidate_cell_xyz = _decode_voxel(candidate_cells, resolution)
+        query_cell_xyz = _decode_voxel(cells[query], resolution)
         cell_distance = (
-            _decode_voxel(candidate_cells, resolution)
-            - cells[query, None, :]
+            candidate_cell_xyz - query_cell_xyz[:, None, :]
         ).abs().max(dim=-1).values
         valid = in_range & (cell_distance <= 1)
 
