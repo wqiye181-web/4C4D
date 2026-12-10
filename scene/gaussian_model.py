@@ -1117,6 +1117,12 @@ class GaussianModel:
                 motion_gate,
                 **coefficient_kwargs,
             )
+            branch_stats_now = {
+                key: value.detach()
+                for key, value in (
+                    getattr(self.coefficient, "last_branch_stats", None) or {}
+                ).items()
+            }
 
             next_xyz = current_xyz + velocity * self.coefficient.smooth_dt
             next_motion = motion.clone()
@@ -1160,11 +1166,8 @@ class GaussianModel:
                             "smooth_gate": smooth_gate.detach(),
                         }
                     )
-                    branch_stats = getattr(
-                        self.coefficient, "last_branch_stats", None
-                    )
-                    if branch_stats:
-                        self.last_uandf_metrics.update(branch_stats)
+                    if branch_stats_now:
+                        self.last_uandf_metrics.update(branch_stats_now)
 
             visible_opacity = active_opacity * (
                 f_min + (f_max - f_min) * tau
