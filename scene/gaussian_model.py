@@ -790,7 +790,13 @@ class GaussianModel:
             raise NotImplementedError("Opacity decay mode not implemented")
         
         opacity = old_opacity
-        if mask is not None: 
+        if mask is not None:
+            # Keep the visibility mask aligned with [N, 1] opacity tensors.
+            # Mixing [N] and [N, 1] here broadcasts to [N, N] and can request
+            # hundreds of GiB after densification.
+            mask = mask.reshape(-1).bool()
+            if old_opacity.ndim > 1:
+                mask = mask.view(-1, *([1] * (old_opacity.ndim - 1)))
             opacity = torch.where(mask, curr_opacity, old_opacity)
             
         self._opacity.data = self.inverse_opacity_activation(opacity)

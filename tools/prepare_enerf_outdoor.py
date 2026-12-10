@@ -126,7 +126,7 @@ def write_points_ply(path, source_ply, num_points, seed=42):
     data["nx"], data["ny"], data["nz"] = normals.T
     data["red"], data["green"], data["blue"] = colors.T
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    PlyData([PlyElement.describe(data, "vertex")]).write(str(path), text=False)
+    PlyData([PlyElement.describe(data, "vertex")]).write(str(path))
 
 
 def main():
@@ -134,7 +134,7 @@ def main():
     parser.add_argument("--source", required=True, help="Extracted scene directory")
     parser.add_argument("--output", required=True, help="4C4D scene directory")
     parser.add_argument("--train-cameras", default="04,07,10,17")
-    parser.add_argument("--frames", default="0:1200", help="Python-like start:stop range")
+    parser.add_argument("--frames", default="0:300", help="Python-like start:stop range")
     parser.add_argument("--background-ply", default=None)
     parser.add_argument("--num-points", type=int, default=300000)
     parser.add_argument("--jpeg-quality", type=int, default=100)
@@ -200,18 +200,20 @@ def main():
         if not selected:
             raise FileNotFoundError(f"No selected frames for camera {name}")
         for frame_path in selected:
-            image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
-            if image is None:
-                raise RuntimeError(f"Cannot read {frame_path}")
-            undistorted = cv2.undistort(image, intrinsic, distortion, None, intrinsic)
             frame_id = int(frame_path.stem)
             output_name = f"{cam}_{frame_id:04d}.jpg"
-            if not cv2.imwrite(
-                str(images_out / output_name),
-                undistorted,
-                [cv2.IMWRITE_JPEG_QUALITY, int(args.jpeg_quality)],
-            ):
-                raise RuntimeError(f"Failed to write {output_name}")
+            output_path = images_out / output_name
+            if not output_path.is_file():
+                image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+                if image is None:
+                    raise RuntimeError(f"Cannot read {frame_path}")
+                undistorted = cv2.undistort(image, intrinsic, distortion, None, intrinsic)
+                if not cv2.imwrite(
+                    str(output_path),
+                    undistorted,
+                    [cv2.IMWRITE_JPEG_QUALITY, int(args.jpeg_quality)],
+                ):
+                    raise RuntimeError(f"Failed to write {output_name}")
             image_entries.append((cam, frame_id, output_name))
 
         if selected[0].stem != "0000" and cam in train_cameras:

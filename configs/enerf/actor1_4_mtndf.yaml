@@ -15,13 +15,13 @@ motion_aware: True
 motion_warmup_from: 500
 motion_warmup_iters: 1500
 motion_voxel_resolution: 64
-decay_smooth_dt: 0.0083333333
+decay_smooth_dt: 0.0333333333
 decay_smooth_alpha: 10.0
 
 ModelParams:
   sh_degree: 3
-  source_path: "data/ENeRF/Actor1_4"
-  model_path: "output/ENeRF/Actor1_4_mtndf_gpu1"
+  source_path: "data/ENeRF/Actor1_4_300f"
+  model_path: "output/ENeRF/Actor1_4_mtndf_300f_gpu1"
   images: "images"
   resolution: 1
   white_background: False
