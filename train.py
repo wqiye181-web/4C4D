@@ -53,6 +53,24 @@ except ImportError:
 from datetime import datetime
 
 
+def capture_inference_checkpoint(gaussians):
+    """Capture an evaluable model without transient optimizer/gradient state."""
+    model_args = list(gaussians.capture())
+    if gaussians.gaussian_dim == 4:
+        transient_indices = range(7, 13)
+    else:
+        transient_indices = range(7, 12)
+    for index in transient_indices:
+        model_args[index] = None
+    if len(model_args) > 21:
+        model_args[21] = None
+    return tuple(model_args)
+
+
+def save_inference_checkpoint(gaussians, iteration, path):
+    torch.save((capture_inference_checkpoint(gaussians), iteration), path)
+
+
 def write_coefficient_diagnostics(gaussians, iteration, path):
     """Write small stage diagnostics without changing the training graph."""
     coefficient = gaussians.coefficient
@@ -136,11 +154,34 @@ def write_coefficient_diagnostics(gaussians, iteration, path):
                 for name, parameter in coefficient.named_parameters()
             }
             gradient_norms = {}
+            nonfinite_parameter_elements = 0
+            nonfinite_gradient_elements = 0
             for name, parameter in coefficient.named_parameters():
+                nonfinite_parameter_elements += int(
+                    (~torch.isfinite(parameter.detach())).sum()
+                )
                 if parameter.grad is not None:
+                    nonfinite_gradient_elements += int(
+                        (~torch.isfinite(parameter.grad)).sum()
+                    )
                     gradient_norms[name] = float(
                         torch.linalg.vector_norm(parameter.grad.detach().float())
                     )
+            gaussian_parameters = (
+                gaussians._xyz,
+                gaussians._features_dc,
+                gaussians._features_rest,
+                gaussians._scaling,
+                gaussians._rotation,
+                gaussians._opacity,
+                gaussians._t,
+                gaussians._scaling_t,
+                gaussians._rotation_r,
+            )
+            for parameter in gaussian_parameters:
+                nonfinite_parameter_elements += int(
+                    (~torch.isfinite(parameter.detach())).sum()
+                )
             record = {
                 "iteration": int(iteration),
                 "count": int(indices.numel()),
@@ -163,6 +204,8 @@ def write_coefficient_diagnostics(gaussians, iteration, path):
                 "feature_sensitivity": sensitivity,
                 "parameter_norms": parameter_norms,
                 "gradient_norms": gradient_norms,
+                "nonfinite_parameter_elements": nonfinite_parameter_elements,
+                "nonfinite_gradient_elements": nonfinite_gradient_elements,
             }
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a") as stream:
@@ -542,12 +585,43 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     if test_psnr >= best_psnr and iteration not in saving_iterations:
                         best_psnr = test_psnr
                         print("\n[ITER {}] Saving best checkpoint".format(iteration))
-                        torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt_best.pth")
+                        if getattr(args, "lightweight_checkpoints", False):
+                            save_inference_checkpoint(
+                                gaussians,
+                                iteration,
+                                scene.model_path + "/chkpnt_best.pth",
+                            )
+                        else:
+                            torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt_best.pth")
                         
                 # Save Gaussians
                 if (iteration in saving_iterations):
                     print("\n[ITER {}] Saving Gaussians".format(iteration))
-                    scene.save(iteration)
+                    if getattr(args, "lightweight_checkpoints", False):
+                        save_inference_checkpoint(
+                            gaussians,
+                            iteration,
+                            scene.model_path + "/chkpnt{}.pth".format(iteration),
+                        )
+                    else:
+                        scene.save(iteration)
+
+                if (
+                    iteration
+                    in getattr(args, "stage_checkpoint_iterations", [])
+                    and iteration not in saving_iterations
+                ):
+                    print(
+                        "\n[ITER {}] Saving lightweight stage checkpoint".format(
+                            iteration
+                        )
+                    )
+                    save_inference_checkpoint(
+                        gaussians,
+                        iteration,
+                        scene.model_path
+                        + "/chkpnt{}_lean.pth".format(iteration),
+                    )
 
     torch.cuda.synchronize()
     training_summary = {
@@ -743,6 +817,8 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_output_fp32", action="store_true", default=False)
     parser.add_argument("--tau_diagnostics", action="store_true", default=False)
     parser.add_argument("--tau_diagnostic_iterations", nargs="+", type=int, default=[])
+    parser.add_argument("--stage_checkpoint_iterations", nargs="+", type=int, default=[])
+    parser.add_argument("--lightweight_checkpoints", action="store_true", default=False)
     parser.add_argument("--uandf_warmup_from", type=int, default=500)
     parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
     parser.add_argument("--uandf_ema", type=float, default=0.9)

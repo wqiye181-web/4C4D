@@ -63,6 +63,10 @@ def main():
     parser.add_argument("--skip_dssim", action="store_true")
     parser.add_argument("--tau_output", type=str, default="")
     parser.add_argument("--opacity_decay", action="store_true", default=True)
+    parser.add_argument("--f_min", type=float, default=0.996)
+    parser.add_argument("--f_max", type=float, default=0.998)
+    parser.add_argument("--decay_from_iter", type=int, default=500)
+    parser.add_argument("--time_aware", action="store_true", default=True)
     parser.add_argument("--hidden_dim", type=int, default=32)
     parser.add_argument("--dropout_rate", type=float, default=0.1)
     parser.add_argument("--motion_aware", action="store_true", default=False)
@@ -201,6 +205,7 @@ def main():
             gaussians.coefficient.eval()
     del model_params
     torch.cuda.empty_cache()
+    base_opacity = gaussians._opacity.detach().clone()
 
     cameras = scene.getTestCameras()
     if len(cameras) == 0:
@@ -225,11 +230,16 @@ def main():
         for index, (gt_image, camera) in enumerate(tqdm(cameras, ncols=80)):
             gt_image = gt_image.cuda()
             camera = camera.cuda()
+            # opacity_decay() updates the base opacity for training.  At
+            # inference, every camera/frame must start from the checkpoint
+            # state so NDF modulation is not accumulated across test views.
+            gaussians._opacity.data.copy_(base_opacity)
             rendered = torch.clamp(
-                render(camera, gaussians, pipe, background, args=None, iteration=iteration + 1)["render"],
+                render(camera, gaussians, pipe, background, args=args, iteration=iteration + 1)["render"],
                 0.0,
                 1.0,
             )
+            gaussians._opacity.data.copy_(base_opacity)
             gt_image = torch.clamp(gt_image, 0.0, 1.0)
 
             if lpips_model is None:

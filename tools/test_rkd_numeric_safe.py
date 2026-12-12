@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Numerical tests for the opt-in RKD safety path."""
 import argparse
+import json
 import math
+import os
+import tempfile
 
 import torch
 
 from module import MotionAwareCoefficient
 from scene.gaussian_model import GaussianModel
+from train import capture_inference_checkpoint, write_coefficient_diagnostics
 from utils.motion_utils import rigid_motion_descriptors
 
 
@@ -149,7 +153,7 @@ def finite_state_test(device):
         rot_4d=True,
         coefficient=MotionAwareCoefficient(
             use_rkd=True, rkd_numeric_safe=True
-        ),
+        ).to(device),
     )
     count = 8
     model._xyz = torch.nn.Parameter(torch.zeros((count, 3), device=device))
@@ -168,6 +172,21 @@ def finite_state_test(device):
     model.optimizer = torch.optim.Adam([model._xyz])
     model._xyz.grad = torch.ones_like(model._xyz)
     model.optimizer.step()
+    inference_state = capture_inference_checkpoint(model)
+    if any(inference_state[index] is not None for index in range(7, 13)):
+        raise AssertionError("inference checkpoint retained transient training state")
+    with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as stream:
+        diagnostics_path = stream.name
+    try:
+        write_coefficient_diagnostics(model, 2500, diagnostics_path)
+        with open(diagnostics_path) as stream:
+            diagnostics = json.loads(stream.readline())
+        if diagnostics["nonfinite_parameter_elements"] != 0:
+            raise AssertionError("diagnostics reported non-finite parameters")
+        if diagnostics["nonfinite_gradient_elements"] != 0:
+            raise AssertionError("diagnostics reported non-finite gradients")
+    finally:
+        os.unlink(diagnostics_path)
     report = model.finite_state_report(include_optimizer=True, include_gradients=True)
     if not report["ok"]:
         raise AssertionError(f"unexpected non-finite state: {report['failures']}")
