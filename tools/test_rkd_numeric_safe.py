@@ -108,6 +108,25 @@ def precision_tests(device):
         assert_finite(f"coefficient gradient {name}", parameter.grad)
     coefficient.zero_grad(set_to_none=True)
 
+    fp32_output_coefficient = MotionAwareCoefficient(
+        use_rkd=True, rkd_numeric_safe=True, rkd_output_fp32=True
+    ).to(device)
+    fp32_output_coefficient.eval()
+    final_linear_input_dtype = {}
+
+    def record_final_linear_dtype(module, layer_inputs):
+        final_linear_input_dtype["value"] = layer_inputs[0].dtype
+
+    hook = fp32_output_coefficient.net[-2].register_forward_pre_hook(
+        record_final_linear_dtype
+    )
+    fp32_output = fp32_output_coefficient(opacity, positions, scales, motion)
+    hook.remove()
+    assert_finite("FP32 output-path coefficient output", fp32_output)
+    if device.type == "cuda":
+        assert final_linear_input_dtype["value"] == torch.float32
+    assert fp32_output.dtype == torch.float32
+
     # CPU FP32 path verifies that the safety changes are not dependent on
     # autocast.
     cpu_coefficient = MotionAwareCoefficient(

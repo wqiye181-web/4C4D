@@ -15,6 +15,7 @@ from tqdm import tqdm
 from arguments import ModelParams, OptimizationParams, PipelineParams
 from gaussian_renderer import render
 from lpipsPyTorch import LPIPS
+from module import Coefficient, MotionAwareCoefficient, ReliableMotionAwareCoefficient
 from scene import GaussianModel, Scene
 from utils.image_utils import psnr
 
@@ -60,6 +61,37 @@ def main():
     parser.add_argument("--max_images", type=int, default=-1)
     parser.add_argument("--save_images", action="store_true")
     parser.add_argument("--skip_dssim", action="store_true")
+    parser.add_argument("--tau_output", type=str, default="")
+    parser.add_argument("--opacity_decay", action="store_true", default=True)
+    parser.add_argument("--hidden_dim", type=int, default=32)
+    parser.add_argument("--dropout_rate", type=float, default=0.1)
+    parser.add_argument("--motion_aware", action="store_true", default=False)
+    parser.add_argument("--motion_warmup_from", type=int, default=500)
+    parser.add_argument("--motion_warmup_iters", type=int, default=1500)
+    parser.add_argument("--motion_voxel_resolution", type=int, default=64)
+    parser.add_argument("--decay_smooth_dt", type=float, default=1.0 / 30.0)
+    parser.add_argument("--decay_smooth_alpha", type=float, default=10.0)
+    parser.add_argument("--use_rkd", action="store_true", default=False)
+    parser.add_argument("--use_uandf", action="store_true", default=False)
+    parser.add_argument("--rkd_knn_k", type=int, default=8)
+    parser.add_argument("--rkd_knn_window", type=int, default=32)
+    parser.add_argument("--rkd_query_chunk", type=int, default=8192)
+    parser.add_argument("--rkd_regularization", type=float, default=1e-4)
+    parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
+    parser.add_argument("--rkd_condition_max", type=float, default=1e8)
+    parser.add_argument("--rkd_finite_check_interval", type=int, default=50)
+    parser.add_argument("--rkd_output_fp32", action="store_true", default=False)
+    parser.add_argument("--uandf_warmup_from", type=int, default=500)
+    parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
+    parser.add_argument("--uandf_ema", type=float, default=0.9)
+    parser.add_argument("--uandf_photo_gamma", type=float, default=10.0)
+    parser.add_argument("--uandf_photo_init", type=float, default=0.01)
+    parser.add_argument("--uandf_visibility_init", type=float, default=0.75)
+    parser.add_argument("--uandf_visibility_floor", type=float, default=0.05)
+    parser.add_argument("--uandf_visibility_threshold", type=float, default=0.01)
+    parser.add_argument("--uandf_stability_gamma", type=float, default=1.0)
+    parser.add_argument("--uandf_stability_deadzone", type=float, default=0.05)
+    parser.add_argument("--uandf_speed_floor", type=float, default=1e-3)
     args = parser.parse_args()
 
     config = OmegaConf.load(args.config)
@@ -77,6 +109,50 @@ def main():
         device="cuda",
     )
 
+    coefficient = None
+    if args.opacity_decay:
+        coefficient_kwargs = dict(
+            hidden_dim=args.hidden_dim,
+            dropout_rate=args.dropout_rate,
+            voxel_resolution=args.motion_voxel_resolution,
+            motion_warmup_from=args.motion_warmup_from,
+            motion_warmup_iters=args.motion_warmup_iters,
+            smooth_dt=args.decay_smooth_dt,
+            smooth_alpha=args.decay_smooth_alpha,
+            use_rkd=args.use_rkd,
+            rkd_knn_k=args.rkd_knn_k,
+            rkd_knn_window=args.rkd_knn_window,
+            rkd_query_chunk=args.rkd_query_chunk,
+            rkd_regularization=args.rkd_regularization,
+            rkd_numeric_safe=args.rkd_numeric_safe,
+            rkd_condition_max=args.rkd_condition_max,
+        )
+        if args.use_uandf:
+            coefficient = ReliableMotionAwareCoefficient(
+                **coefficient_kwargs,
+                uandf_warmup_from=args.uandf_warmup_from,
+                uandf_warmup_iters=args.uandf_warmup_iters,
+                uncertainty_ema=args.uandf_ema,
+            ).cuda()
+        elif args.motion_aware:
+            coefficient = MotionAwareCoefficient(
+                **coefficient_kwargs,
+                rkd_output_fp32=args.rkd_output_fp32,
+            ).cuda()
+        else:
+            coefficient = Coefficient(
+                hidden_dim=args.hidden_dim,
+                dropout_rate=args.dropout_rate,
+            ).cuda()
+        coefficient.photo_residual_init = args.uandf_photo_init
+        coefficient.visibility_support_init = args.uandf_visibility_init
+        coefficient.uandf_visibility_floor = args.uandf_visibility_floor
+        coefficient.uandf_visibility_threshold = args.uandf_visibility_threshold
+        coefficient.uandf_photo_gamma = args.uandf_photo_gamma
+        coefficient.uandf_stability_gamma = args.uandf_stability_gamma
+        coefficient.uandf_stability_deadzone = args.uandf_stability_deadzone
+        coefficient.uandf_speed_floor = args.uandf_speed_floor
+
     gaussians = GaussianModel(
         dataset.sh_degree,
         gaussian_dim=args.gaussian_dim,
@@ -84,6 +160,7 @@ def main():
         rot_4d=args.rot_4d,
         force_sh_3d=args.force_sh_3d,
         sh_degree_t=2 if pipe.eval_shfs_4d else 0,
+        coefficient=coefficient,
     )
     scene = Scene(
         dataset,
@@ -96,8 +173,32 @@ def main():
         testing_view=args.testing_view,
     )
 
-    model_params, iteration = torch.load(args.checkpoint, map_location="cuda")
+    # Loading the full training tuple directly on CUDA can transiently double
+    # peak memory because it contains Adam states in addition to model tensors.
+    # Load on CPU, discard evaluation-irrelevant optimizer states, and move only
+    # the actual model tensors to the GPU.
+    model_params, iteration = torch.load(args.checkpoint, map_location="cpu")
+    model_params = list(model_params)
+    optimizer_index = 11 if args.gaussian_dim == 4 else 10
+    model_params[optimizer_index] = None
+    model_params[optimizer_index + 1] = None
+    model_params = [
+        value.cuda() if torch.is_tensor(value) else value
+        for value in model_params
+    ]
     gaussians.restore(model_params, None)
+    gaussians.configure_ua_cameras(scene.getTrainCameras().viewpoint_stack)
+    if gaussians.coefficient is not None:
+        gaussians.coefficient.eval()
+        if args.tau_output:
+            from train import write_coefficient_diagnostics
+
+            write_coefficient_diagnostics(
+                gaussians,
+                iteration,
+                args.tau_output,
+            )
+            gaussians.coefficient.eval()
     del model_params
     torch.cuda.empty_cache()
 
@@ -151,6 +252,11 @@ def main():
                 lpips_model(gt_image.unsqueeze(0), rendered.unsqueeze(0)).mean()
             )
 
+            record = {
+                "index": index,
+                "image_name": camera.image_name,
+                "ground_truth": camera.image_path,
+            }
             if args.save_images:
                 from PIL import Image
                 import numpy as np
@@ -159,9 +265,8 @@ def main():
                 name = "{:05d}_{}.png".format(index, camera.image_name)
                 render_path = os.path.join(image_dir, name)
                 Image.fromarray(image).save(render_path, compress_level=1)
-                manifest.append(
-                    {"render": render_path, "ground_truth": camera.image_path}
-                )
+                record["render"] = render_path
+            manifest.append(record)
 
     result = {
         "checkpoint_iteration": int(iteration),
@@ -182,9 +287,8 @@ def main():
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     with open(args.output, "w") as output_file:
         json.dump(result, output_file, indent=2)
-    if args.save_images:
-        with open(os.path.join(os.path.dirname(args.output), "metric_manifest.json"), "w") as manifest_file:
-            json.dump(manifest, manifest_file)
+    with open(os.path.join(os.path.dirname(args.output), "metric_manifest.json"), "w") as manifest_file:
+        json.dump(manifest, manifest_file)
     print(json.dumps(result, indent=2))
     torch.cuda.empty_cache()
 

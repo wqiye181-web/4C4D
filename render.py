@@ -68,7 +68,10 @@ def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot
                 uncertainty_ema=decay_args.uandf_ema,
             ).cuda()
         elif decay_args.motion_aware:
-            coefficient = MotionAwareCoefficient(**coefficient_kwargs).cuda()
+            coefficient = MotionAwareCoefficient(
+                **coefficient_kwargs,
+                rkd_output_fp32=decay_args.rkd_output_fp32,
+            ).cuda()
         else:
             coefficient = Coefficient(
                 hidden_dim=decay_args.hidden_dim,
@@ -210,6 +213,7 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
     parser.add_argument("--rkd_condition_max", type=float, default=1e8)
     parser.add_argument("--rkd_finite_check_interval", type=int, default=50)
+    parser.add_argument("--rkd_output_fp32", action="store_true", default=False)
     parser.add_argument("--uandf_warmup_from", type=int, default=500)
     parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
     parser.add_argument("--uandf_ema", type=float, default=0.9)

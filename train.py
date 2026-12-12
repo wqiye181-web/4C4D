@@ -53,6 +53,124 @@ except ImportError:
 from datetime import datetime
 
 
+def write_coefficient_diagnostics(gaussians, iteration, path):
+    """Write small stage diagnostics without changing the training graph."""
+    coefficient = gaussians.coefficient
+    if coefficient is None:
+        return
+    was_training = coefficient.training
+    coefficient.eval()
+    try:
+        with torch.no_grad():
+            n = gaussians.get_xyz.shape[0]
+            if n == 0:
+                return
+            finite = (
+                torch.isfinite(gaussians._xyz).all(1)
+                & torch.isfinite(gaussians._t).all(1)
+                & torch.isfinite(gaussians._scaling).all(1)
+                & torch.isfinite(gaussians._scaling_t).all(1)
+                & torch.isfinite(gaussians._rotation).all(1)
+                & torch.isfinite(gaussians._rotation_r).all(1)
+            )
+            valid = torch.where(finite)[0]
+            if valid.numel() == 0:
+                return
+            count = min(4096, valid.numel())
+            positions = torch.linspace(
+                0, valid.numel() - 1, count, device=valid.device
+            ).long()
+            indices = valid[positions]
+            current_xyz, velocity, motion = gaussians.get_motion_descriptors(
+                5.0, indices
+            )
+            active_opacity = gaussians.get_opacity[indices]
+            active_scales = gaussians.get_scaling_xyzt[indices]
+            motion_gate = coefficient.motion_gate(iteration)
+            tau = coefficient(
+                active_opacity, current_xyz, active_scales, motion, motion_gate
+            )
+            next_xyz = current_xyz + velocity * coefficient.smooth_dt
+            next_motion = motion.clone()
+            next_motion[:, 0] += coefficient.smooth_dt / (
+                gaussians.time_duration[1] - gaussians.time_duration[0] + 1e-6
+            )
+            tau_next = coefficient(
+                active_opacity, next_xyz, active_scales, next_motion, motion_gate
+            )
+            nonrigid = (
+                motion[:, 3:4]
+                if getattr(coefficient, "use_rkd", False)
+                else motion[:, 2:3]
+            )
+            smooth = {}
+            for alpha in (3.0, 5.0, 10.0):
+                gate = torch.exp(-alpha * nonrigid)
+                smooth[str(alpha)] = {
+                    "mean_gate": float(gate.mean()),
+                    "p50_gate": float(torch.quantile(gate, 0.5)),
+                    "loss": float((gate * torch.abs(tau - tau_next)).mean()),
+                }
+
+            # Direct feature sensitivity in the network's normalized feature space.
+            op = active_opacity.mul(2).sub(1)
+            pos = coefficient._normalize_feature(current_xyz)
+            sca = coefficient._normalize_feature(
+                torch.log(active_scales + 1e-6)
+            )
+            encoded = coefficient._normalize_feature(
+                coefficient._encode_motion(motion)
+            )
+            inputs = torch.cat((op, pos, sca, encoded), 1)
+            base = coefficient.net(inputs)
+            sensitivity = {}
+            motion_dim = encoded.shape[1]
+            for offset in range(motion_dim):
+                perturbed = inputs.clone()
+                perturbed[:, -motion_dim + offset] += 1.0
+                delta = (coefficient.net(perturbed) - base).abs().mean()
+                sensitivity[str(offset)] = float(delta)
+
+            parameter_norms = {
+                name: float(torch.linalg.vector_norm(parameter.detach().float()))
+                for name, parameter in coefficient.named_parameters()
+            }
+            gradient_norms = {}
+            for name, parameter in coefficient.named_parameters():
+                if parameter.grad is not None:
+                    gradient_norms[name] = float(
+                        torch.linalg.vector_norm(parameter.grad.detach().float())
+                    )
+            record = {
+                "iteration": int(iteration),
+                "count": int(indices.numel()),
+                "tau": {
+                    "mean": float(tau.mean()),
+                    "std": float(tau.std(unbiased=False)),
+                    "p10": float(torch.quantile(tau, 0.1)),
+                    "p50": float(torch.quantile(tau, 0.5)),
+                    "p90": float(torch.quantile(tau, 0.9)),
+                },
+                "tau_next": {
+                    "mean": float(tau_next.mean()),
+                    "std": float(tau_next.std(unbiased=False)),
+                },
+                "nonrigid": {
+                    "mean": float(nonrigid.mean()),
+                    "p50": float(torch.quantile(nonrigid, 0.5)),
+                },
+                "smooth": smooth,
+                "feature_sensitivity": sensitivity,
+                "parameter_norms": parameter_norms,
+                "gradient_norms": gradient_norms,
+            }
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as stream:
+            stream.write(json.dumps(record) + "\n")
+    finally:
+        coefficient.train(was_training)
+
+
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, debug_from,
              gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size):
     
@@ -93,7 +211,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     uncertainty_ema=args.uandf_ema,
                 ).cuda()
             else:
-                coefficient = MotionAwareCoefficient(**coefficient_kwargs).cuda()
+                coefficient = MotionAwareCoefficient(
+                    **coefficient_kwargs,
+                    rkd_output_fp32=args.rkd_output_fp32,
+                ).cuda()
         else:
             coefficient = Coefficient(
                 hidden_dim=args.hidden_dim,
@@ -366,6 +487,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         gaussians.reset_opacity()
                         torch.cuda.empty_cache()
                         
+                if (
+                    getattr(args, "tau_diagnostics", False)
+                    and iteration in getattr(args, "tau_diagnostic_iterations", [])
+                ):
+                    write_coefficient_diagnostics(
+                        gaussians,
+                        iteration,
+                        os.path.join(scene.model_path, "tau_diagnostics.jsonl"),
+                    )
+
                 # Optimizer step
                 if iteration < opt.iterations:
                     if getattr(args, "rkd_numeric_safe", False):
@@ -609,6 +740,9 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
     parser.add_argument("--rkd_condition_max", type=float, default=1e8)
     parser.add_argument("--rkd_finite_check_interval", type=int, default=50)
+    parser.add_argument("--rkd_output_fp32", action="store_true", default=False)
+    parser.add_argument("--tau_diagnostics", action="store_true", default=False)
+    parser.add_argument("--tau_diagnostic_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--uandf_warmup_from", type=int, default=500)
     parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
     parser.add_argument("--uandf_ema", type=float, default=0.9)

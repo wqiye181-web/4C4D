@@ -75,6 +75,7 @@ class MotionAwareCoefficient(nn.Module):
         rkd_regularization=1e-4,
         rkd_numeric_safe=False,
         rkd_condition_max=1e8,
+        rkd_output_fp32=False,
     ):
         super().__init__()
         self.motion_aware = True
@@ -92,6 +93,7 @@ class MotionAwareCoefficient(nn.Module):
         self.rkd_regularization = rkd_regularization
         self.rkd_numeric_safe = rkd_numeric_safe
         self.rkd_condition_max = rkd_condition_max
+        self.rkd_output_fp32 = rkd_output_fp32
         self.autocast_dtype = (
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         )
@@ -117,12 +119,24 @@ class MotionAwareCoefficient(nn.Module):
             feature.std(0, keepdim=True, unbiased=False) + 1e-6
         )
 
+    def _forward_logits(self, inputs):
+        value = inputs
+        for layer in self.net[:-2]:
+            value = layer(value)
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            return self.net[-2](value.float())
+
     def _forward_mlp(self, inputs):
         with torch.amp.autocast(
             device_type="cuda", dtype=self.autocast_dtype, enabled=inputs.is_cuda
         ):
+            if self.rkd_output_fp32:
+                logits = checkpoint(
+                    self._forward_logits, inputs, use_reentrant=False
+                )
+                return torch.sigmoid(logits.float())
             output = checkpoint(self.net, inputs, use_reentrant=False)
-        return output.float()
+            return output.float()
 
     def forward(self, opacity, positions, scales, motion, motion_scale=1.0):
         opacity = opacity.mul(2).sub(1)
