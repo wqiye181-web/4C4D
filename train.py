@@ -82,6 +82,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 rkd_knn_window=args.rkd_knn_window,
                 rkd_query_chunk=args.rkd_query_chunk,
                 rkd_regularization=args.rkd_regularization,
+                rkd_numeric_safe=args.rkd_numeric_safe,
+                rkd_condition_max=args.rkd_condition_max,
             )
             if args.use_uandf:
                 coefficient = ReliableMotionAwareCoefficient(
@@ -366,12 +368,39 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         
                 # Optimizer step
                 if iteration < opt.iterations:
+                    if getattr(args, "rkd_numeric_safe", False):
+                        check_interval = max(
+                            1, int(getattr(args, "rkd_finite_check_interval", 50))
+                        )
+                        if (
+                            iteration == 1
+                            or iteration % check_interval == 0
+                            or iteration == opt.iterations
+                        ):
+                            gaussians.assert_finite_state(
+                                iteration=iteration,
+                                stage="before_optimizer_step",
+                                include_optimizer=False,
+                                include_gradients=True,
+                            )
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
                     
                     if gaussians.coefficient is not None:
                         gaussians.coef_optimizer.step()
                         gaussians.coef_optimizer.zero_grad(set_to_none = True)
+                    if getattr(args, "rkd_numeric_safe", False):
+                        if (
+                            iteration == 1
+                            or iteration % check_interval == 0
+                            or iteration == opt.iterations
+                        ):
+                            gaussians.assert_finite_state(
+                                iteration=iteration,
+                                stage="after_optimizer_step",
+                                include_optimizer=True,
+                                include_gradients=False,
+                            )
                         
                     if pipe.env_map_res and iteration < pipe.env_optimize_until:
                         env_map_optimizer.step()
@@ -577,6 +606,9 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_knn_window", type=int, default=32)
     parser.add_argument("--rkd_query_chunk", type=int, default=8192)
     parser.add_argument("--rkd_regularization", type=float, default=1e-4)
+    parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
+    parser.add_argument("--rkd_condition_max", type=float, default=1e8)
+    parser.add_argument("--rkd_finite_check_interval", type=int, default=50)
     parser.add_argument("--uandf_warmup_from", type=int, default=500)
     parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
     parser.add_argument("--uandf_ema", type=float, default=0.9)

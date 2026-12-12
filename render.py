@@ -57,6 +57,8 @@ def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot
             rkd_knn_window=decay_args.rkd_knn_window,
             rkd_query_chunk=decay_args.rkd_query_chunk,
             rkd_regularization=decay_args.rkd_regularization,
+            rkd_numeric_safe=decay_args.rkd_numeric_safe,
+            rkd_condition_max=decay_args.rkd_condition_max,
         )
         if decay_args.use_uandf:
             coefficient = ReliableMotionAwareCoefficient(
@@ -205,6 +207,9 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_knn_window", type=int, default=32)
     parser.add_argument("--rkd_query_chunk", type=int, default=8192)
     parser.add_argument("--rkd_regularization", type=float, default=1e-4)
+    parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
+    parser.add_argument("--rkd_condition_max", type=float, default=1e8)
+    parser.add_argument("--rkd_finite_check_interval", type=int, default=50)
     parser.add_argument("--uandf_warmup_from", type=int, default=500)
     parser.add_argument("--uandf_warmup_iters", type=int, default=1500)
     parser.add_argument("--uandf_ema", type=float, default=0.9)

@@ -355,6 +355,12 @@ class GaussianModel:
                 regularization=getattr(
                     self.coefficient, "rkd_regularization", 1e-4
                 ),
+                numeric_safe=bool(
+                    getattr(self.coefficient, "rkd_numeric_safe", False)
+                ),
+                condition_max=float(
+                    getattr(self.coefficient, "rkd_condition_max", 1e8)
+                ),
             )
         else:
             speed = torch.linalg.norm(velocity, dim=1, keepdim=True)
@@ -995,6 +1001,112 @@ class GaussianModel:
                                                     lr_delay_mult=training_args.position_lr_delay_mult,
                                                     max_steps=training_args.position_lr_max_steps)
         self._ensure_uandf_state(self.get_xyz.shape[0])
+
+    def _finite_tensor_failure(self, name, value):
+        if not torch.is_tensor(value) or not torch.is_floating_point(value):
+            return None
+        bad = int((~torch.isfinite(value)).sum())
+        if bad == 0:
+            return None
+        return {
+            "name": name,
+            "nonfinite": bad,
+            "total": int(value.numel()),
+        }
+
+    def finite_state_report(self, include_optimizer=True, include_gradients=False):
+        """Return a read-only finite-state report for training diagnostics."""
+        failures = []
+        parameter_names = (
+            "_xyz",
+            "_features_dc",
+            "_features_rest",
+            "_scaling",
+            "_rotation",
+            "_opacity",
+            "_t",
+            "_scaling_t",
+            "_rotation_r",
+            "max_radii2D",
+            "xyz_gradient_accum",
+            "t_gradient_accum",
+            "denom",
+        )
+        if self._uandf_state_initialized:
+            parameter_names += (
+                "_uandf_velocity_ema",
+                "_uandf_velocity_ema_sq",
+                "_uandf_photo_residual_ema",
+                "_uandf_visibility_support",
+            )
+
+        for name in parameter_names:
+            failure = self._finite_tensor_failure(name, getattr(self, name, None))
+            if failure:
+                failures.append(failure)
+
+        if include_gradients:
+            for name in parameter_names:
+                parameter = getattr(self, name, None)
+                if not torch.is_tensor(parameter):
+                    continue
+                failure = self._finite_tensor_failure(
+                    "grad:" + name, parameter.grad
+                )
+                if failure:
+                    failures.append(failure)
+            if self.coefficient is not None:
+                for name, parameter in self.coefficient.named_parameters():
+                    failure = self._finite_tensor_failure(
+                        "coefficient_grad:" + name, parameter.grad
+                    )
+                    if failure:
+                        failures.append(failure)
+
+        if include_optimizer:
+            optimizers = (
+                ("optimizer", self.optimizer),
+                ("coef_optimizer", self.coef_optimizer),
+            )
+            for optimizer_name, optimizer in optimizers:
+                if optimizer is None:
+                    continue
+                group_names = {}
+                for group in optimizer.param_groups:
+                    group_name = group.get("name", "parameter")
+                    for parameter in group.get("params", []):
+                        group_names[id(parameter)] = group_name
+                for parameter, state in optimizer.state.items():
+                    group_name = group_names.get(id(parameter), "parameter")
+                    for state_name, value in state.items():
+                        failure = self._finite_tensor_failure(
+                            f"{optimizer_name}:{group_name}:{state_name}", value
+                        )
+                        if failure:
+                            failures.append(failure)
+
+        return {
+            "ok": not failures,
+            "failures": failures,
+        }
+
+    def assert_finite_state(
+        self,
+        iteration=None,
+        stage="",
+        include_optimizer=True,
+        include_gradients=False,
+    ):
+        report = self.finite_state_report(
+            include_optimizer=include_optimizer,
+            include_gradients=include_gradients,
+        )
+        if report["ok"]:
+            return report
+        location = f"iteration={iteration} stage={stage}".strip()
+        raise FloatingPointError(
+            f"Non-finite Gaussian state at {location}: {report['failures']}"
+        )
 
     def update_learning_rate(self, iteration):
         ''' Learning rate scheduling per step '''

@@ -73,6 +73,8 @@ class MotionAwareCoefficient(nn.Module):
         rkd_knn_window=32,
         rkd_query_chunk=8192,
         rkd_regularization=1e-4,
+        rkd_numeric_safe=False,
+        rkd_condition_max=1e8,
     ):
         super().__init__()
         self.motion_aware = True
@@ -88,6 +90,8 @@ class MotionAwareCoefficient(nn.Module):
         self.rkd_knn_window = rkd_knn_window
         self.rkd_query_chunk = rkd_query_chunk
         self.rkd_regularization = rkd_regularization
+        self.rkd_numeric_safe = rkd_numeric_safe
+        self.rkd_condition_max = rkd_condition_max
         self.autocast_dtype = (
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         )
@@ -174,6 +178,8 @@ class ReliableMotionAwareCoefficient(nn.Module):
         rkd_knn_window=32,
         rkd_query_chunk=8192,
         rkd_regularization=1e-4,
+        rkd_numeric_safe=False,
+        rkd_condition_max=1e8,
         uncertainty_ema=0.9,
     ):
         super().__init__()
@@ -192,6 +198,8 @@ class ReliableMotionAwareCoefficient(nn.Module):
         self.rkd_knn_window = rkd_knn_window
         self.rkd_query_chunk = rkd_query_chunk
         self.rkd_regularization = rkd_regularization
+        self.rkd_numeric_safe = rkd_numeric_safe
+        self.rkd_condition_max = rkd_condition_max
         self.uncertainty_ema = uncertainty_ema
         self.autocast_dtype = (
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
