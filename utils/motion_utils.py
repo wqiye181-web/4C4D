@@ -265,6 +265,31 @@ def robust_voxel_knn_indices(
                 gathered_indices = torch.cat(
                     (best_indices, candidate), dim=1
                 )
+                missing = slots - gathered_distance.shape[1]
+                if missing > 0:
+                    gathered_distance = torch.cat(
+                        (
+                            gathered_distance,
+                            torch.full(
+                                (query.numel(), missing),
+                                float("inf"),
+                                dtype=points.dtype,
+                                device=points.device,
+                            ),
+                        ),
+                        dim=1,
+                    )
+                    gathered_indices = torch.cat(
+                        (
+                            gathered_indices,
+                            torch.zeros(
+                                (query.numel(), missing),
+                                dtype=torch.long,
+                                device=points.device,
+                            ),
+                        ),
+                        dim=1,
+                    )
                 best_distance, selected = torch.topk(
                     gathered_distance, k=slots, dim=1, largest=False
                 )
