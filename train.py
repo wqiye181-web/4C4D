@@ -258,6 +258,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     uandf_warmup_iters=args.uandf_warmup_iters,
                     uncertainty_ema=args.uandf_ema,
                     uandf_residual_motion_head=args.uandf_residual_motion_head,
+                    uandf_fp32_velocity_stats=args.uandf_fp32_velocity_stats,
+                    uandf_confidence_mode=args.uandf_confidence_mode,
                 ).cuda()
             else:
                 coefficient = MotionAwareCoefficient(
@@ -846,6 +848,12 @@ if __name__ == "__main__":
     parser.add_argument("--uandf_stability_deadzone", type=float, default=0.05)
     parser.add_argument("--uandf_speed_floor", type=float, default=1e-3)
     parser.add_argument("--uandf_residual_motion_head", action="store_true", default=False)
+    parser.add_argument("--uandf_fp32_velocity_stats", action="store_true", default=False)
+    parser.add_argument(
+        "--uandf_confidence_mode",
+        choices=("legacy", "separated_motion"),
+        default="legacy",
+    )
     
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)

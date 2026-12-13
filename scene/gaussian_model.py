@@ -27,6 +27,8 @@ from utils.motion_utils import (
     projected_pixel_coordinates,
     rigid_motion_descriptors,
     sample_image_bilinear,
+    separated_motion_reliability,
+    stable_ema_velocity_statistics,
 )
 import math
 
@@ -421,6 +423,21 @@ class GaussianModel:
             getattr(self.coefficient, "use_uandf", False)
         )
 
+    def _uses_stable_uandf_velocity(self):
+        return bool(
+            getattr(
+                self.coefficient,
+                "uandf_fp32_velocity_stats",
+                False,
+            )
+            or getattr(
+                self.coefficient,
+                "uandf_confidence_mode",
+                "legacy",
+            )
+            == "separated_motion"
+        )
+
     def configure_ua_cameras(self, cameras):
         if not self.uandf_enabled():
             return
@@ -448,12 +465,33 @@ class GaussianModel:
         ):
             return
         device = self._xyz.device
+        stable_velocity = self._uses_stable_uandf_velocity()
+        velocity_dtype = torch.float32 if stable_velocity else torch.float16
         self._uandf_velocity_ema = torch.zeros(
-            (num_points, 3), dtype=torch.float16, device=device
+            (num_points, 3), dtype=velocity_dtype, device=device
         )
-        self._uandf_velocity_ema_sq = torch.zeros(
-            (num_points, 3), dtype=torch.float16, device=device
-        )
+        if stable_velocity:
+            self._uandf_velocity_var = torch.zeros(
+                (num_points, 3), dtype=torch.float32, device=device
+            )
+            if (
+                getattr(
+                    self.coefficient,
+                    "uandf_confidence_mode",
+                    "legacy",
+                )
+                == "separated_motion"
+            ):
+                self._uandf_velocity_prev = torch.zeros(
+                    (num_points, 3), dtype=torch.float32, device=device
+                )
+                self._uandf_velocity_innovation_ema = torch.zeros(
+                    (num_points, 1), dtype=torch.float32, device=device
+                )
+        else:
+            self._uandf_velocity_ema_sq = torch.zeros(
+                (num_points, 3), dtype=torch.float16, device=device
+            )
         self._uandf_photo_residual_ema = torch.full(
             (num_points, 1),
             float(getattr(self.coefficient, "photo_residual_init", 0.01)),
@@ -478,11 +516,26 @@ class GaussianModel:
         if self._uandf_state_initialized:
             state = {
                 "velocity_ema": self._uandf_velocity_ema,
-                "velocity_ema_sq": self._uandf_velocity_ema_sq,
                 "photo_residual_ema": self._uandf_photo_residual_ema,
                 "visibility_support": self._uandf_visibility_support,
                 "initialized": self._uandf_initialized,
             }
+            if self._uses_stable_uandf_velocity():
+                state["velocity_variance"] = self._uandf_velocity_var
+                if (
+                    getattr(
+                        self.coefficient,
+                        "uandf_confidence_mode",
+                        "legacy",
+                    )
+                    == "separated_motion"
+                ):
+                    state["velocity_prev"] = self._uandf_velocity_prev
+                    state["velocity_innovation_ema"] = (
+                        self._uandf_velocity_innovation_ema
+                    )
+            else:
+                state["velocity_ema_sq"] = self._uandf_velocity_ema_sq
         return tuple(model_args) + (state,)
 
     def _load_uandf_state(self, state):
@@ -495,12 +548,58 @@ class GaussianModel:
                     self._uandf_velocity_ema.dtype,
                 )
             )
-            self._uandf_velocity_ema_sq.copy_(
-                state["velocity_ema_sq"].to(
-                    self._uandf_velocity_ema_sq.device,
-                    self._uandf_velocity_ema_sq.dtype,
+            if self._uses_stable_uandf_velocity():
+                if "velocity_variance" not in state:
+                    raise RuntimeError(
+                        "FP32 UA-NDF velocity statistics require "
+                        "checkpoint key 'velocity_variance'"
+                    )
+                self._uandf_velocity_var.copy_(
+                    state["velocity_variance"].to(
+                        self._uandf_velocity_var.device,
+                        self._uandf_velocity_var.dtype,
+                    )
                 )
-            )
+                if (
+                    getattr(
+                        self.coefficient,
+                        "uandf_confidence_mode",
+                        "legacy",
+                    )
+                    == "separated_motion"
+                ):
+                    if (
+                        "velocity_prev" not in state
+                        or "velocity_innovation_ema" not in state
+                    ):
+                        raise RuntimeError(
+                            "Separated UA-NDF confidence requires "
+                            "velocity_prev and velocity_innovation_ema"
+                        )
+                    self._uandf_velocity_prev.copy_(
+                        state["velocity_prev"].to(
+                            self._uandf_velocity_prev.device,
+                            self._uandf_velocity_prev.dtype,
+                        )
+                    )
+                    self._uandf_velocity_innovation_ema.copy_(
+                        state["velocity_innovation_ema"].to(
+                            self._uandf_velocity_innovation_ema.device,
+                            self._uandf_velocity_innovation_ema.dtype,
+                        )
+                    )
+            else:
+                if "velocity_ema_sq" not in state:
+                    raise RuntimeError(
+                        "Legacy UA-NDF velocity statistics require "
+                        "checkpoint key 'velocity_ema_sq'"
+                    )
+                self._uandf_velocity_ema_sq.copy_(
+                    state["velocity_ema_sq"].to(
+                        self._uandf_velocity_ema_sq.device,
+                        self._uandf_velocity_ema_sq.dtype,
+                    )
+                )
             self._uandf_photo_residual_ema.copy_(
                 state["photo_residual_ema"].to(
                     self._uandf_photo_residual_ema.device,
@@ -549,9 +648,28 @@ class GaussianModel:
             self._uandf_velocity_ema = extend(
                 self._uandf_velocity_ema, 0.0
             )
-            self._uandf_velocity_ema_sq = extend(
-                self._uandf_velocity_ema_sq, 0.0
-            )
+            if self._uses_stable_uandf_velocity():
+                self._uandf_velocity_var = extend(
+                    self._uandf_velocity_var, 0.0
+                )
+                if (
+                    getattr(
+                        self.coefficient,
+                        "uandf_confidence_mode",
+                        "legacy",
+                    )
+                    == "separated_motion"
+                ):
+                    self._uandf_velocity_prev = extend(
+                        self._uandf_velocity_prev, 0.0
+                    )
+                    self._uandf_velocity_innovation_ema = extend(
+                        self._uandf_velocity_innovation_ema, 0.0
+                    )
+            else:
+                self._uandf_velocity_ema_sq = extend(
+                    self._uandf_velocity_ema_sq, 0.0
+                )
             self._uandf_photo_residual_ema = extend(
                 self._uandf_photo_residual_ema,
                 float(getattr(self.coefficient, "photo_residual_init", 0.01)),
@@ -568,7 +686,22 @@ class GaussianModel:
         if not self._uandf_state_initialized:
             return
         self._uandf_velocity_ema = self._uandf_velocity_ema[keep_mask]
-        self._uandf_velocity_ema_sq = self._uandf_velocity_ema_sq[keep_mask]
+        if self._uses_stable_uandf_velocity():
+            self._uandf_velocity_var = self._uandf_velocity_var[keep_mask]
+            if (
+                getattr(
+                    self.coefficient,
+                    "uandf_confidence_mode",
+                    "legacy",
+                )
+                == "separated_motion"
+            ):
+                self._uandf_velocity_prev = self._uandf_velocity_prev[keep_mask]
+                self._uandf_velocity_innovation_ema = (
+                    self._uandf_velocity_innovation_ema[keep_mask]
+                )
+        else:
+            self._uandf_velocity_ema_sq = self._uandf_velocity_ema_sq[keep_mask]
         self._uandf_photo_residual_ema = self._uandf_photo_residual_ema[keep_mask]
         self._uandf_visibility_support = self._uandf_visibility_support[keep_mask]
         self._uandf_initialized = self._uandf_initialized[keep_mask]
@@ -586,16 +719,21 @@ class GaussianModel:
                 "visibility": empty,
                 "stability": empty,
                 "photometric": empty,
+                "motion_reliability": empty,
+                "motion_innovation": empty,
                 "uandf_gate": empty,
             }
 
         visibility = self._uandf_visibility_support[indices].float().clamp(0, 1)
         photo_residual = self._uandf_photo_residual_ema[indices].float()
         velocity_mean = self._uandf_velocity_ema[indices].float()
-        velocity_sq = self._uandf_velocity_ema_sq[indices].float()
-        velocity_var = (
-            velocity_sq - velocity_mean.pow(2)
-        ).clamp_min(0.0)
+        if self._uses_stable_uandf_velocity():
+            velocity_var = self._uandf_velocity_var[indices].float().clamp_min(0.0)
+        else:
+            velocity_sq = self._uandf_velocity_ema_sq[indices].float()
+            velocity_var = (
+                velocity_sq - velocity_mean.pow(2)
+            ).clamp_min(0.0)
         velocity_std = torch.linalg.norm(
             torch.sqrt(velocity_var), dim=1, keepdim=True
         )
@@ -626,9 +764,30 @@ class GaussianModel:
             -stability_gamma
             * torch.clamp_min(relative_drift - stability_deadzone, 0.0)
         ).clamp(0.0, 1.0)
-        confidence = (
-            visibility_score * photometric_score * stability_score
-        ).clamp_min(1e-8).pow(1.0 / 3.0)
+        confidence_mode = getattr(
+            self.coefficient, "uandf_confidence_mode", "legacy"
+        )
+        if confidence_mode == "separated_motion":
+            motion_innovation = self._uandf_velocity_innovation_ema[
+                indices
+            ].float().clamp_min(0.0)
+            motion_reliability = separated_motion_reliability(
+                velocity_mean,
+                motion_innovation,
+                speed_floor=speed_floor,
+                gamma=stability_gamma,
+            )
+            confidence = motion_reliability
+        elif confidence_mode == "legacy":
+            motion_innovation = torch.zeros_like(mean_speed)
+            motion_reliability = stability_score
+            confidence = (
+                visibility_score * photometric_score * stability_score
+            ).clamp_min(1e-8).pow(1.0 / 3.0)
+        else:
+            raise ValueError(
+                f"Unknown UA-NDF confidence mode: {confidence_mode}"
+            )
         gate = float(self.coefficient.uandf_gate(iteration))
         effective = confidence * gate
         factors = {
@@ -636,6 +795,8 @@ class GaussianModel:
             "visibility": visibility_score,
             "stability": stability_score,
             "photometric": photometric_score,
+            "motion_reliability": motion_reliability,
+            "motion_innovation": motion_innovation,
             "uandf_gate": torch.full_like(confidence, gate),
         }
         return effective, factors
@@ -713,12 +874,52 @@ class GaussianModel:
         initialized = self._uandf_initialized[active_indices]
 
         old_mean = self._uandf_velocity_ema[active_indices].float()
-        new_mean = ema * old_mean + (1.0 - ema) * velocity
-        new_mean = torch.where(initialized, new_mean, velocity)
-
-        old_sq = self._uandf_velocity_ema_sq[active_indices].float()
-        new_sq = ema * old_sq + (1.0 - ema) * velocity.pow(2)
-        new_sq = torch.where(initialized, new_sq, velocity.pow(2))
+        alpha = 1.0 - ema
+        stable_velocity = self._uses_stable_uandf_velocity()
+        if stable_velocity:
+            old_var = self._uandf_velocity_var[active_indices].float()
+            separated_motion = (
+                getattr(
+                    self.coefficient,
+                    "uandf_confidence_mode",
+                    "legacy",
+                )
+                == "separated_motion"
+            )
+            if separated_motion:
+                old_prev = self._uandf_velocity_prev[active_indices].float()
+                old_innovation = (
+                    self._uandf_velocity_innovation_ema[
+                        active_indices
+                    ].float()
+                )
+            else:
+                old_prev = velocity
+                old_innovation = torch.zeros(
+                    (velocity.shape[0], 1),
+                    dtype=torch.float32,
+                    device=velocity.device,
+                )
+            (
+                new_mean,
+                new_var,
+                new_innovation,
+                _,
+            ) = stable_ema_velocity_statistics(
+                old_mean,
+                old_var,
+                old_prev,
+                old_innovation,
+                velocity,
+                initialized,
+                ema,
+            )
+        else:
+            new_mean = ema * old_mean + alpha * velocity
+            new_mean = torch.where(initialized, new_mean, velocity)
+            old_sq = self._uandf_velocity_ema_sq[active_indices].float()
+            new_sq = ema * old_sq + alpha * velocity.pow(2)
+            new_sq = torch.where(initialized, new_sq, velocity.pow(2))
 
         old_photo = self._uandf_photo_residual_ema[active_indices].float()
         update = photometric_valid[:, None]
@@ -735,8 +936,26 @@ class GaussianModel:
             initialized, new_visibility, visibility_support
         )
 
-        self._uandf_velocity_ema[active_indices] = new_mean.to(torch.float16)
-        self._uandf_velocity_ema_sq[active_indices] = new_sq.to(torch.float16)
+        mean_dtype = torch.float32 if stable_velocity else torch.float16
+        self._uandf_velocity_ema[active_indices] = new_mean.to(mean_dtype)
+        if stable_velocity:
+            self._uandf_velocity_var[active_indices] = new_var.to(torch.float32)
+            if (
+                getattr(
+                    self.coefficient,
+                    "uandf_confidence_mode",
+                    "legacy",
+                )
+                == "separated_motion"
+            ):
+                self._uandf_velocity_innovation_ema[
+                    active_indices
+                ] = new_innovation.to(torch.float32)
+                self._uandf_velocity_prev[active_indices] = velocity.to(
+                    torch.float32
+                )
+        else:
+            self._uandf_velocity_ema_sq[active_indices] = new_sq.to(torch.float16)
         self._uandf_photo_residual_ema[active_indices] = new_photo.to(torch.float16)
         self._uandf_visibility_support[active_indices] = new_visibility.to(
             torch.float16
@@ -1048,10 +1267,25 @@ class GaussianModel:
         if self._uandf_state_initialized:
             parameter_names += (
                 "_uandf_velocity_ema",
-                "_uandf_velocity_ema_sq",
                 "_uandf_photo_residual_ema",
                 "_uandf_visibility_support",
             )
+            if self._uses_stable_uandf_velocity():
+                parameter_names += ("_uandf_velocity_var",)
+                if (
+                    getattr(
+                        self.coefficient,
+                        "uandf_confidence_mode",
+                        "legacy",
+                    )
+                    == "separated_motion"
+                ):
+                    parameter_names += (
+                        "_uandf_velocity_prev",
+                        "_uandf_velocity_innovation_ema",
+                    )
+            else:
+                parameter_names += ("_uandf_velocity_ema_sq",)
 
         for name in parameter_names:
             failure = self._finite_tensor_failure(name, getattr(self, name, None))

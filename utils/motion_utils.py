@@ -335,6 +335,56 @@ def _safe_sqrt(value, eps=1e-6):
     return torch.sqrt(value.clamp_min(0) + eps * eps) - eps
 
 
+def stable_ema_velocity_statistics(
+    previous_mean,
+    previous_variance,
+    previous_velocity,
+    previous_innovation,
+    velocity,
+    initialized,
+    ema,
+):
+    """Update mean/variance and temporal innovation without cancellation."""
+    ema = float(ema)
+    alpha = 1.0 - ema
+    delta = velocity - previous_mean
+    updated_mean = previous_mean + alpha * delta
+    updated_variance = ema * previous_variance + alpha * delta * (
+        velocity - updated_mean
+    )
+    innovation = 0.5 * (
+        velocity - previous_velocity
+    ).square().sum(dim=1, keepdim=True)
+    updated_innovation = ema * previous_innovation + alpha * innovation
+
+    updated_mean = torch.where(initialized, updated_mean, velocity)
+    updated_variance = torch.where(
+        initialized,
+        updated_variance.clamp_min(0.0),
+        torch.zeros_like(updated_variance),
+    )
+    updated_innovation = torch.where(
+        initialized, updated_innovation, innovation
+    )
+    return updated_mean, updated_variance, updated_innovation, innovation
+
+
+def separated_motion_reliability(
+    velocity_mean,
+    velocity_innovation,
+    speed_floor=1e-3,
+    gamma=1.0,
+):
+    """Reliability from temporal innovation relative to coherent motion."""
+    mean_speed_squared = velocity_mean.square().sum(
+        dim=1, keepdim=True
+    )
+    denominator = mean_speed_squared + float(speed_floor) ** 2
+    return torch.exp(
+        -float(gamma) * velocity_innovation.clamp_min(0.0) / denominator
+    ).clamp(0.0, 1.0)
+
+
 def rigid_motion_descriptors(
     points,
     velocities,

@@ -211,6 +211,8 @@ class ReliableMotionAwareCoefficient(nn.Module):
         rkd_condition_max=1e8,
         uncertainty_ema=0.9,
         uandf_residual_motion_head=False,
+        uandf_fp32_velocity_stats=False,
+        uandf_confidence_mode="legacy",
     ):
         super().__init__()
         self.motion_aware = True
@@ -237,6 +239,8 @@ class ReliableMotionAwareCoefficient(nn.Module):
         self.rkd_condition_max = rkd_condition_max
         self.uncertainty_ema = uncertainty_ema
         self.uandf_residual_motion_head = bool(uandf_residual_motion_head)
+        self.uandf_fp32_velocity_stats = bool(uandf_fp32_velocity_stats)
+        self.uandf_confidence_mode = uandf_confidence_mode
         self.autocast_dtype = (
             torch.bfloat16
             if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
