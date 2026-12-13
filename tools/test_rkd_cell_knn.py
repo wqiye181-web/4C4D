@@ -23,15 +23,10 @@ def exact_knn(
         dtype=torch.long,
         device=points.device,
     )
-    square = points.square().sum(dim=1)
     for start in range(0, query_indices.numel(), query_block):
         end = min(start + query_block, query_indices.numel())
         query = query_indices[start:end]
-        distance = (
-            square[query, None]
-            + square[None]
-            - 2.0 * points[query] @ points.transpose(0, 1)
-        ).clamp_min(0.0)
+        distance = torch.cdist(points[query], points).square()
         if not include_self:
             distance[
                 torch.arange(query.numel(), device=points.device), query

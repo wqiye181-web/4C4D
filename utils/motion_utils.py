@@ -158,8 +158,6 @@ def robust_voxel_knn_indices(
         torch.arange(-radius, radius + 1, device=points.device),
     )
     result = torch.empty((n, k), dtype=torch.long, device=points.device)
-    points_square = points.square().sum(dim=1)
-
     def exact_global(query):
         output = torch.empty(
             (query.numel(), k), dtype=torch.long, device=points.device
@@ -167,11 +165,7 @@ def robust_voxel_knn_indices(
         for start in range(0, query.numel(), fallback_chunk):
             end = min(start + fallback_chunk, query.numel())
             current = query[start:end]
-            distance = (
-                points_square[current, None]
-                + points_square[None]
-                - 2.0 * points[current] @ points.transpose(0, 1)
-            ).clamp_min(0.0)
+            distance = torch.cdist(points[current], points).square()
             if not include_self:
                 distance[
                     torch.arange(current.numel(), device=points.device),
@@ -247,14 +241,8 @@ def robust_voxel_knn_indices(
                     gather_position.clamp(0, n - 1)
                 ]
                 candidate_distance = (
-                    points_square[query, None]
-                    + points_square[candidate]
-                    - 2.0
-                    * (
-                        points[query, None]
-                        * points[candidate]
-                    ).sum(dim=-1)
-                ).clamp_min(0.0)
+                    points[query, None] - points[candidate]
+                ).square().sum(dim=-1)
                 reject = ~valid | candidate.eq(query[:, None])
                 candidate_distance = candidate_distance.masked_fill(
                     reject, float("inf")
