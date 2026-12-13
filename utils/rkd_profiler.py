@@ -161,7 +161,8 @@ class RKDKNNProfiler:
         }
         self.iterations.append(record)
         self.current = None
-        self.write()
+        if len(self.iterations) >= self.max_iterations:
+            self.write()
 
     def write(self):
         if not self.output_path:
