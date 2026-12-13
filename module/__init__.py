@@ -195,6 +195,7 @@ class ReliableMotionAwareCoefficient(nn.Module):
         rkd_numeric_safe=False,
         rkd_condition_max=1e8,
         uncertainty_ema=0.9,
+        uandf_residual_motion_head=False,
     ):
         super().__init__()
         self.motion_aware = True
@@ -215,6 +216,7 @@ class ReliableMotionAwareCoefficient(nn.Module):
         self.rkd_numeric_safe = rkd_numeric_safe
         self.rkd_condition_max = rkd_condition_max
         self.uncertainty_ema = uncertainty_ema
+        self.uandf_residual_motion_head = bool(uandf_residual_motion_head)
         self.autocast_dtype = (
             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         )
@@ -228,13 +230,20 @@ class ReliableMotionAwareCoefficient(nn.Module):
         self.motion_head = nn.Linear(hidden_dim + self.motion_dim, 1)
         self.base_head = nn.Linear(hidden_dim, 1)
 
-        # Both paths initially reproduce the same MT-NDF function. The base
-        # path is trained explicitly during confidence warm-up and whenever
-        # confidence is low; the extra motion columns start at zero.
+        # Legacy UA-NDF initialized both branches to the same function and
+        # mixed them by confidence. The residual variant instead initializes
+        # the motion head to exactly zero, so the base branch is always in the
+        # optimization path and the motion branch learns only a correction.
         with torch.no_grad():
-            self.motion_head.weight[:, :hidden_dim].copy_(self.base_head.weight)
-            self.motion_head.weight[:, hidden_dim:].zero_()
-            self.motion_head.bias.copy_(self.base_head.bias)
+            if self.uandf_residual_motion_head:
+                self.motion_head.weight.zero_()
+                self.motion_head.bias.zero_()
+            else:
+                self.motion_head.weight[:, :hidden_dim].copy_(
+                    self.base_head.weight
+                )
+                self.motion_head.weight[:, hidden_dim:].zero_()
+                self.motion_head.bias.copy_(self.base_head.bias)
 
         self.last_branch_stats = None
 
@@ -263,16 +272,18 @@ class ReliableMotionAwareCoefficient(nn.Module):
         shared = self.trunk(inputs)
         motion_logits = self.motion_head(torch.cat((shared, motion), dim=1))
         base_logits = self.base_head(shared)
+        if self.uandf_residual_motion_head:
+            return base_logits, motion_logits
         return torch.sigmoid(motion_logits), torch.sigmoid(base_logits)
 
     def _forward_mlp(self, inputs, motion):
         with torch.amp.autocast(
             device_type="cuda", dtype=self.autocast_dtype, enabled=inputs.is_cuda
         ):
-            motion_tau, base_tau = checkpoint(
+            motion_output, base_output = checkpoint(
                 self._forward_heads, inputs, motion, use_reentrant=False
             )
-        return motion_tau.float(), base_tau.float()
+        return motion_output.float(), base_output.float()
 
     def forward(
         self,
@@ -291,12 +302,26 @@ class ReliableMotionAwareCoefficient(nn.Module):
             self._encode_motion(motion)
         ) * motion_scale
         inputs = torch.cat((opacity, pos, sca, encoded_motion), dim=1)
-        motion_tau, base_tau = self._forward_mlp(inputs, encoded_motion)
+        motion_output, base_output = self._forward_mlp(inputs, encoded_motion)
 
         if confidence is None:
-            confidence = torch.ones_like(motion_tau)
-        confidence = confidence.to(motion_tau.dtype).clamp(0.0, 1.0)
-        tau = (1.0 - confidence) * base_tau + confidence * motion_tau
+            confidence = torch.ones_like(base_output)
+        confidence = confidence.to(base_output.dtype).clamp(0.0, 1.0)
+        if self.uandf_residual_motion_head:
+            base_logits = base_output
+            motion_residual_logits = motion_output
+            tau = torch.sigmoid(
+                base_logits + confidence * motion_residual_logits
+            )
+            base_tau = torch.sigmoid(base_logits)
+            motion_tau = torch.sigmoid(
+                base_logits + motion_residual_logits
+            )
+        else:
+            motion_tau = motion_output
+            base_tau = base_output
+            tau = (1.0 - confidence) * base_tau + confidence * motion_tau
+            motion_residual_logits = None
         with torch.no_grad():
             self.last_branch_stats = {
                 "confidence": confidence.detach(),
@@ -304,4 +329,8 @@ class ReliableMotionAwareCoefficient(nn.Module):
                 "tau_motion": motion_tau.detach(),
                 "tau": tau.detach(),
             }
+            if motion_residual_logits is not None:
+                self.last_branch_stats["motion_residual_logits"] = (
+                    motion_residual_logits.detach()
+                )
         return tau

@@ -96,6 +96,7 @@ def main():
     parser.add_argument("--uandf_stability_gamma", type=float, default=1.0)
     parser.add_argument("--uandf_stability_deadzone", type=float, default=0.05)
     parser.add_argument("--uandf_speed_floor", type=float, default=1e-3)
+    parser.add_argument("--uandf_residual_motion_head", action="store_true", default=False)
     args = parser.parse_args()
 
     config = OmegaConf.load(args.config)
@@ -137,6 +138,7 @@ def main():
                 uandf_warmup_from=args.uandf_warmup_from,
                 uandf_warmup_iters=args.uandf_warmup_iters,
                 uncertainty_ema=args.uandf_ema,
+                uandf_residual_motion_head=args.uandf_residual_motion_head,
             ).cuda()
         elif args.motion_aware:
             coefficient = MotionAwareCoefficient(

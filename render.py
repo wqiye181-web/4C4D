@@ -66,6 +66,7 @@ def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot
                 uandf_warmup_from=decay_args.uandf_warmup_from,
                 uandf_warmup_iters=decay_args.uandf_warmup_iters,
                 uncertainty_ema=decay_args.uandf_ema,
+                uandf_residual_motion_head=decay_args.uandf_residual_motion_head,
             ).cuda()
         elif decay_args.motion_aware:
             coefficient = MotionAwareCoefficient(
@@ -225,6 +226,7 @@ if __name__ == "__main__":
     parser.add_argument("--uandf_stability_gamma", type=float, default=1.0)
     parser.add_argument("--uandf_stability_deadzone", type=float, default=0.05)
     parser.add_argument("--uandf_speed_floor", type=float, default=1e-3)
+    parser.add_argument("--uandf_residual_motion_head", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=6666)
     parser.add_argument("--exhaust_test", action="store_true")
     parser.add_argument('--total_frames', type=int, default=300)

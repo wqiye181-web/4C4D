@@ -98,6 +98,27 @@ def module_switch_tests(device):
             parameter.grad is not None for parameter in coefficient.parameters()
         ), name
         coefficient.zero_grad(set_to_none=True)
+
+    residual = ReliableMotionAwareCoefficient(
+        use_rkd=True,
+        uandf_warmup_from=0,
+        uandf_warmup_iters=1,
+        uandf_residual_motion_head=True,
+    ).to(device)
+    residual_motion = torch.rand((count, 4), device=device) * 0.2
+    residual_output = residual(
+        opacity,
+        positions,
+        scales,
+        residual_motion,
+        confidence=torch.zeros((count, 1), device=device),
+    )
+    assert torch.equal(
+        residual_output, residual.last_branch_stats["tau_base"]
+    )
+    residual_output.mean().backward()
+    assert residual.base_head.weight.grad.abs().sum() > 0
+    assert torch.count_nonzero(residual.motion_head.weight.grad) == 0
     print("module_switch_tests: OK")
 
 
