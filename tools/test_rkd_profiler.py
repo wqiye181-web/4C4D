@@ -43,6 +43,7 @@ def main():
             k=8,
             knn_mode="robust_cells",
         )
+        assert not profiler.should_profile(1)
         profiler.record_start("total_knn")
         profiled = robust_voxel_knn_indices(
             points,
