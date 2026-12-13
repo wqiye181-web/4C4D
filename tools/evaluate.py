@@ -116,7 +116,6 @@ def main():
         choices=("legacy", "separated_motion"),
         default="legacy",
     )
-    parser.add_argument("--uandf_fp32_velocity_stats", action="store_true", default=False)
     args = parser.parse_args()
 
     config = OmegaConf.load(args.config)
