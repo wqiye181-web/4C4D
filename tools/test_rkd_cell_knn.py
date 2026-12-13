@@ -128,7 +128,7 @@ def correctness_tests(device):
     print("edge_cases: OK")
 
 
-def benchmark(device, points, radius):
+def benchmark(device, points, radius, query_chunk, candidate_block):
     torch.manual_seed(23)
     clusters = torch.randn((points, 3), device=device) * 0.03
     cluster_centers = torch.randint(
@@ -142,7 +142,14 @@ def benchmark(device, points, radius):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
-    robust = robust_voxel_knn_indices(xyz, k=8, resolution=256, radius=radius)
+    robust = robust_voxel_knn_indices(
+        xyz,
+        k=8,
+        resolution=256,
+        radius=radius,
+        query_chunk=query_chunk,
+        candidate_block=candidate_block,
+    )
     if device.type == "cuda":
         torch.cuda.synchronize()
     robust_seconds = time.perf_counter() - started
@@ -180,10 +187,18 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--benchmark-points", type=int, default=100000)
     parser.add_argument("--radius", type=int, default=1)
+    parser.add_argument("--query-chunk", type=int, default=8192)
+    parser.add_argument("--candidate-block", type=int, default=4096)
     args = parser.parse_args()
     device = torch.device(args.device)
     correctness_tests(device)
-    benchmark(device, args.benchmark_points, args.radius)
+    benchmark(
+        device,
+        args.benchmark_points,
+        args.radius,
+        args.query_chunk,
+        args.candidate_block,
+    )
     print("all_rkd_cell_knn_tests: OK")
 
 
