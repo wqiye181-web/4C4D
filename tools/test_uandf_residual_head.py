@@ -106,10 +106,12 @@ def gated_gradient_test(device):
     zero_stats = {
         "base": _grad_norm(zero_confidence.base_head.weight),
         "motion": _grad_norm(zero_confidence.motion_head.weight),
-        "trunk": _grad_norm(zero_confidence.trunk[0].weight),
+        "base_trunk": _grad_norm(zero_confidence.base_trunk[0].weight),
+        "motion_trunk": _grad_norm(zero_confidence.trunk[0].weight),
     }
     assert zero_stats["base"] > 0
-    assert zero_stats["trunk"] > 0
+    assert zero_stats["base_trunk"] > 0
+    assert zero_stats["motion_trunk"] == 0
     assert zero_stats["motion"] == 0
 
     full_confidence = _module(device, residual=True)
@@ -124,11 +126,13 @@ def gated_gradient_test(device):
     full_stats = {
         "base": _grad_norm(full_confidence.base_head.weight),
         "motion": _grad_norm(full_confidence.motion_head.weight),
-        "trunk": _grad_norm(full_confidence.trunk[0].weight),
+        "base_trunk": _grad_norm(full_confidence.base_trunk[0].weight),
+        "motion_trunk": _grad_norm(full_confidence.trunk[0].weight),
     }
     assert full_stats["base"] > 0
     assert full_stats["motion"] > 0
-    assert full_stats["trunk"] > 0
+    assert full_stats["base_trunk"] > 0
+    assert full_stats["motion_trunk"] > 0
 
     legacy = _module(device, residual=False)
     output = legacy(
