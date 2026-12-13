@@ -81,6 +81,7 @@ class RKDKNNProfiler:
             "events": {stage: [] for stage in STAGES + ("total_knn", "total_rkd")},
             "open_events": {stage: [] for stage in STAGES + ("total_knn", "total_rkd")},
             "stage_peak_mib": {stage: [] for stage in STAGES + ("total_knn",)},
+            "counts": {"exact_fallback_queries": 0},
             "wall_start": time.perf_counter(),
         }
         self.record_start("total_rkd")
@@ -111,6 +112,13 @@ class RKDKNNProfiler:
             self.current["stage_peak_mib"][stage].append(
                 torch.cuda.max_memory_allocated() / (1024 ** 2)
             )
+
+    def add_count(self, name, value):
+        if self.current is None:
+            return
+        self.current["counts"][name] = (
+            self.current["counts"].get(name, 0) + int(value)
+        )
 
     def finish(self):
         if self.current is None:
@@ -144,6 +152,15 @@ class RKDKNNProfiler:
             "M": current["M"],
             "K": current["K"],
             "knn_mode": current["knn_mode"],
+            "exact_fallback_queries": current["counts"].get(
+                "exact_fallback_queries", 0
+            ),
+            "exact_fallback_fraction": (
+                current["counts"].get("exact_fallback_queries", 0)
+                / current["M"]
+                if current["M"] > 0
+                else 0.0
+            ),
             "stage_ms": stage_ms,
             "stage_peak_allocated_mib": stage_peak_mib,
             "knn_peak_allocated_mib": max(

@@ -351,6 +351,11 @@ def robust_voxel_knn_indices(
         duplicate = (sorted_indices[:, 1:] == sorted_indices[:, :-1]).any(dim=1)
         if bool(duplicate.any()):
             best_indices[duplicate] = exact_global(query[duplicate])
+        if profiler is not None:
+            profiler.add_count(
+                "exact_fallback_queries",
+                int((incomplete | duplicate).sum()),
+            )
         complete = ~incomplete
         if bool(complete.any()):
             ordering = torch.argsort(

@@ -76,6 +76,8 @@ def main():
     for value in record["stage_peak_allocated_mib"].values():
         assert math.isfinite(value) and value >= 0.0
     assert record["cache_hit_rate"] == "N/A"
+    assert record["exact_fallback_queries"] >= 0
+    assert 0.0 <= record["exact_fallback_fraction"] <= 1.0
     assert report["stage_summary"]["total_knn"]["p50_ms"] >= 0.0
     print("rkd_profiler_test: OK")
     print(json.dumps(report["stage_summary"], indent=2))
