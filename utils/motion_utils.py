@@ -313,6 +313,10 @@ def robust_voxel_knn_indices(
         if bool(incomplete.any()):
             fallback_query = query[incomplete]
             best_indices[incomplete] = exact_global(fallback_query)
+        sorted_indices = torch.sort(best_indices, dim=1).values
+        duplicate = (sorted_indices[:, 1:] == sorted_indices[:, :-1]).any(dim=1)
+        if bool(duplicate.any()):
+            best_indices[duplicate] = exact_global(query[duplicate])
         complete = ~incomplete
         if bool(complete.any()):
             ordering = torch.argsort(
