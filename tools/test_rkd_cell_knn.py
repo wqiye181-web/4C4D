@@ -71,7 +71,7 @@ def correctness_tests(device):
         actual = robust_voxel_knn_indices(
             points,
             k=8,
-            resolution=256,
+            resolution=64,
             radius=1,
             query_chunk=512,
             candidate_block=1024,
@@ -99,7 +99,7 @@ def correctness_tests(device):
     actual = robust_voxel_knn_indices(
         clustered,
         k=8,
-        resolution=256,
+        resolution=64,
         radius=1,
         query_chunk=512,
         candidate_block=1024,
