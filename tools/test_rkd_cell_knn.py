@@ -71,8 +71,8 @@ def correctness_tests(device):
         actual = robust_voxel_knn_indices(
             points,
             k=8,
-            resolution=64,
-            radius=1,
+            resolution=256,
+            radius=4,
             query_chunk=512,
             candidate_block=1024,
             include_self=include_self,
@@ -99,8 +99,8 @@ def correctness_tests(device):
     actual = robust_voxel_knn_indices(
         clustered,
         k=8,
-        resolution=64,
-        radius=1,
+        resolution=256,
+        radius=4,
         query_chunk=512,
         candidate_block=1024,
     )
@@ -145,7 +145,7 @@ def benchmark(device, points):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
-    robust = robust_voxel_knn_indices(xyz, k=8, resolution=256, radius=1)
+    robust = robust_voxel_knn_indices(xyz, k=8, resolution=256, radius=4)
     if device.type == "cuda":
         torch.cuda.synchronize()
     robust_seconds = time.perf_counter() - started
