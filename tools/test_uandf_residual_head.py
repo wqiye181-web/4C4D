@@ -57,14 +57,35 @@ def switch_compatibility_test(device):
 
 def residual_initialization_test(device):
     model = _module(device, residual=True)
+    assert model.base_trunk is not None
+    assert model.base_trunk[0].in_features == 8
+    assert model.trunk[0].in_features == 12
     opacity, positions, scales, motion = _inputs(device)
     confidence = torch.linspace(0.0, 1.0, 512, device=device)[:, None]
     with torch.no_grad():
         output = model(opacity, positions, scales, motion, confidence=confidence)
+        changed_motion = motion.clone()
+        changed_motion[:, 1:] = torch.rand_like(changed_motion[:, 1:])
+        changed_output = model(
+            opacity,
+            positions,
+            scales,
+            changed_motion,
+            confidence=torch.zeros((512, 1), device=device),
+        )
     base = model.last_branch_stats["tau_base"]
     residual_logits = model.last_branch_stats["motion_residual_logits"]
     assert torch.count_nonzero(residual_logits) == 0
     assert torch.allclose(output, base, rtol=0.0, atol=1e-7)
+    with torch.no_grad():
+        original_base = model(
+            opacity,
+            positions,
+            scales,
+            motion,
+            confidence=torch.zeros((512, 1), device=device),
+        )
+    assert torch.equal(original_base, changed_output)
     print("residual_initialization_fp32: OK")
 
 

@@ -227,6 +227,15 @@ class ReliableMotionAwareCoefficient(nn.Module):
             nn.ReLU(),
             nn.Dropout(dropout_rate),
         )
+        self.base_trunk = (
+            nn.Sequential(
+                nn.Linear(8, hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout_rate),
+            )
+            if self.uandf_residual_motion_head
+            else None
+        )
         self.motion_head = nn.Linear(hidden_dim + self.motion_dim, 1)
         self.base_head = nn.Linear(hidden_dim, 1)
 
@@ -268,20 +277,27 @@ class ReliableMotionAwareCoefficient(nn.Module):
     def _encode_motion(self, motion):
         return MotionAwareCoefficient._encode_motion(self, motion)
 
-    def _forward_heads(self, inputs, motion):
+    def _forward_heads(self, static_inputs, inputs, motion):
         shared = self.trunk(inputs)
+        base_shared = (
+            self.base_trunk(static_inputs) if self.base_trunk is not None else shared
+        )
         motion_logits = self.motion_head(torch.cat((shared, motion), dim=1))
-        base_logits = self.base_head(shared)
+        base_logits = self.base_head(base_shared)
         if self.uandf_residual_motion_head:
             return motion_logits, base_logits
         return torch.sigmoid(motion_logits), torch.sigmoid(base_logits)
 
-    def _forward_mlp(self, inputs, motion):
+    def _forward_mlp(self, static_inputs, inputs, motion):
         with torch.amp.autocast(
             device_type="cuda", dtype=self.autocast_dtype, enabled=inputs.is_cuda
         ):
             motion_output, base_output = checkpoint(
-                self._forward_heads, inputs, motion, use_reentrant=False
+                self._forward_heads,
+                static_inputs,
+                inputs,
+                motion,
+                use_reentrant=False,
             )
         return motion_output.float(), base_output.float()
 
@@ -301,8 +317,11 @@ class ReliableMotionAwareCoefficient(nn.Module):
         encoded_motion = self._normalize_feature(
             self._encode_motion(motion)
         ) * motion_scale
-        inputs = torch.cat((opacity, pos, sca, encoded_motion), dim=1)
-        motion_output, base_output = self._forward_mlp(inputs, encoded_motion)
+        static_inputs = torch.cat((opacity, pos, sca), dim=1)
+        inputs = torch.cat((static_inputs, encoded_motion), dim=1)
+        motion_output, base_output = self._forward_mlp(
+            static_inputs, inputs, encoded_motion
+        )
 
         if confidence is None:
             confidence = torch.ones_like(base_output)
