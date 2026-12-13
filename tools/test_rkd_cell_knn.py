@@ -201,7 +201,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--benchmark-points", type=int, default=100000)
-    parser.add_argument("--radius", type=int, default=1)
+    parser.add_argument("--radius", type=int, default=3)
     parser.add_argument("--query-chunk", type=int, default=8192)
     parser.add_argument("--candidate-block", type=int, default=4096)
     args = parser.parse_args()

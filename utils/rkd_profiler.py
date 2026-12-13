@@ -45,9 +45,17 @@ def _summarize(values):
 class RKDKNNProfiler:
     """CUDA-event profiler enabled only for selected RKD iterations."""
 
-    def __init__(self, max_iterations=50, output_path=None):
+    def __init__(
+        self,
+        max_iterations=50,
+        output_path=None,
+        collect_candidate_counts=False,
+    ):
         self.max_iterations = max(0, int(max_iterations))
         self.output_path = output_path
+        self.collect_candidate_counts_enabled = bool(
+            collect_candidate_counts
+        )
         self.seen_iterations = set()
         self.iterations = []
         self.current = None
@@ -81,7 +89,8 @@ class RKDKNNProfiler:
             "events": {stage: [] for stage in STAGES + ("total_knn", "total_rkd")},
             "open_events": {stage: [] for stage in STAGES + ("total_knn", "total_rkd")},
             "stage_peak_mib": {stage: [] for stage in STAGES + ("total_knn",)},
-            "counts": {"exact_fallback_queries": 0},
+            "counts": {},
+            "candidate_counts": [],
             "wall_start": time.perf_counter(),
         }
         self.record_start("total_rkd")
@@ -120,6 +129,19 @@ class RKDKNNProfiler:
             self.current["counts"].get(name, 0) + int(value)
         )
 
+    def set_count(self, name, value):
+        if self.current is None:
+            return
+        self.current["counts"][name] = int(value)
+
+    def add_candidate_counts(self, counts):
+        """Store one candidate-count vector without synchronizing the caller."""
+        if self.current is None or not self.collect_candidate_counts_enabled:
+            return
+        self.current["candidate_counts"].append(
+            counts.detach().to(dtype=torch.long).clone()
+        )
+
     def finish(self):
         if self.current is None:
             return
@@ -145,6 +167,39 @@ class RKDKNNProfiler:
             stage: max(values, default=0.0)
             for stage, values in current["stage_peak_mib"].items()
         }
+        candidate_counts = (
+            torch.cat(current["candidate_counts"]).cpu()
+            if current["candidate_counts"]
+            else torch.empty(0, dtype=torch.long)
+        )
+        if candidate_counts.numel():
+            candidate_count_summary = {
+                "mean": float(candidate_counts.double().mean()),
+                "p50": float(torch.quantile(candidate_counts.double(), 0.5)),
+                "p90": float(torch.quantile(candidate_counts.double(), 0.9)),
+                "p99": float(torch.quantile(candidate_counts.double(), 0.99)),
+                "min": int(candidate_counts.min()),
+                "max": int(candidate_counts.max()),
+                "zero_fraction": float(
+                    (candidate_counts == 0).double().mean()
+                ),
+                "below_k_fraction": float(
+                    (candidate_counts < self.current["K"] - 1)
+                    .double()
+                    .mean()
+                ),
+            }
+        else:
+            candidate_count_summary = {
+                "mean": 0.0,
+                "p50": 0.0,
+                "p90": 0.0,
+                "p99": 0.0,
+                "min": 0,
+                "max": 0,
+                "zero_fraction": 0.0,
+                "below_k_fraction": 0.0,
+            }
         record = {
             "iteration": current["iteration"],
             "N_total": current["N_total"],
@@ -152,6 +207,7 @@ class RKDKNNProfiler:
             "M": current["M"],
             "K": current["K"],
             "knn_mode": current["knn_mode"],
+            "counts": dict(current["counts"]),
             "exact_fallback_queries": current["counts"].get(
                 "exact_fallback_queries", 0
             ),
@@ -163,6 +219,7 @@ class RKDKNNProfiler:
             ),
             "stage_ms": stage_ms,
             "stage_peak_allocated_mib": stage_peak_mib,
+            "candidate_count": candidate_count_summary,
             "knn_peak_allocated_mib": max(
                 (
                     stage_peak_mib[stage]

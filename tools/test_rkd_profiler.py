@@ -80,6 +80,37 @@ def main():
     assert record["exact_fallback_queries"] >= 0
     assert 0.0 <= record["exact_fallback_fraction"] <= 1.0
     assert report["stage_summary"]["total_knn"]["p50_ms"] >= 0.0
+
+    axis = torch.linspace(0.0, 1.0, 16, device=device)
+    dense_points = torch.stack(
+        torch.meshgrid(axis, axis, axis, indexing="ij"),
+        dim=-1,
+    ).reshape(-1, 3).contiguous()
+    dense_profiler = RKDKNNProfiler(max_iterations=1)
+    assert dense_profiler.begin(
+        iteration=2,
+        n_total=dense_points.shape[0],
+        n_active=dense_points.shape[0],
+        num_queries=dense_points.shape[0],
+        k=8,
+        knn_mode="robust_cells",
+    )
+    dense_profiler.record_start("total_knn")
+    _ = robust_voxel_knn_indices(
+        dense_points,
+        k=8,
+        resolution=16,
+        radius=1,
+        query_chunk=8192,
+        candidate_block=4096,
+        profiler=dense_profiler,
+    )
+    dense_profiler.record_end("total_knn")
+    dense_profiler.finish()
+    dense_record = dense_profiler.iterations[0]
+    assert dense_record["counts"]["incomplete_queries"] == 0
+    assert dense_record["counts"]["duplicate_queries"] == 0
+    assert dense_record["exact_fallback_queries"] == 0
     print("rkd_profiler_test: OK")
     print(json.dumps(report["stage_summary"], indent=2))
 

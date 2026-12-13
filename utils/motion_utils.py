@@ -150,6 +150,7 @@ def robust_voxel_knn_indices(
     fallback_chunk = max(1, int(fallback_chunk))
 
     if profiler is not None:
+        profiler.set_count("knn_reference_points", n)
         profiler.record_start("grid_build")
     rank = max(0, int(robust_quantile * n) - 1)
     lower = []
@@ -217,21 +218,26 @@ def robust_voxel_knn_indices(
         query = queries[start:end]
         query_cells = cells_xyz[query]
         slots = k - 1 if include_self else k
-        if include_self:
-            best_indices = query[:, None]
-            best_distance = torch.zeros(
-                (query.numel(), 1), dtype=points.dtype, device=points.device
+        collect_candidate_counts = (
+            profiler is not None
+            and profiler.collect_candidate_counts_enabled
+        )
+        if collect_candidate_counts:
+            query_candidate_count = torch.zeros(
+                query.numel(), dtype=torch.long, device=points.device
             )
-        else:
-            best_indices = torch.empty(
-                (query.numel(), slots), dtype=torch.long, device=points.device
-            )
-            best_distance = torch.full(
-                (query.numel(), slots),
-                float("inf"),
-                dtype=points.dtype,
-                device=points.device,
-            )
+        # Query self is inserted only once, after selecting its K-1 neighbors.
+        # Seeding the K-1 buffer with self makes Top-K retain self and later
+        # duplicate it, forcing every sufficiently populated query to fallback.
+        best_indices = torch.empty(
+            (query.numel(), slots), dtype=torch.long, device=points.device
+        )
+        best_distance = torch.full(
+            (query.numel(), slots),
+            float("inf"),
+            dtype=points.dtype,
+            device=points.device,
+        )
 
         for offset in offsets:
             if profiler is not None:
@@ -286,6 +292,10 @@ def robust_voxel_knn_indices(
                     points[query, None] - points[candidate]
                 ).square().sum(dim=-1)
                 reject = ~valid | candidate.eq(query[:, None])
+                if collect_candidate_counts:
+                    query_candidate_count += (
+                        ~reject
+                    ).sum(dim=1)
                 candidate_distance = candidate_distance.masked_fill(
                     reject, float("inf")
                 )
@@ -344,6 +354,20 @@ def robust_voxel_knn_indices(
                     dim=1,
                 )
         incomplete = ~torch.isfinite(best_distance[:, -1])
+        local_duplicate = None
+        if profiler is not None:
+            if collect_candidate_counts:
+                profiler.add_candidate_counts(query_candidate_count)
+            sorted_local_indices = torch.sort(best_indices, dim=1).values
+            local_duplicate = (
+                sorted_local_indices[:, 1:]
+                == sorted_local_indices[:, :-1]
+            ).any(dim=1)
+            profiler.add_count("incomplete_queries", int(incomplete.sum()))
+            profiler.add_count(
+                "duplicate_queries",
+                int((local_duplicate & ~incomplete).sum()),
+            )
         if bool(incomplete.any()):
             fallback_query = query[incomplete]
             best_indices[incomplete] = exact_global(fallback_query)
