@@ -72,6 +72,11 @@ class MotionAwareCoefficient(nn.Module):
         rkd_knn_k=8,
         rkd_knn_window=32,
         rkd_query_chunk=8192,
+        rkd_knn_mode="legacy_window",
+        rkd_knn_resolution=256,
+        rkd_knn_radius=1,
+        rkd_knn_candidate_block=4096,
+        rkd_knn_robust_quantile=0.001,
         rkd_regularization=1e-4,
         rkd_numeric_safe=False,
         rkd_condition_max=1e8,
@@ -90,6 +95,11 @@ class MotionAwareCoefficient(nn.Module):
         self.rkd_knn_k = rkd_knn_k
         self.rkd_knn_window = rkd_knn_window
         self.rkd_query_chunk = rkd_query_chunk
+        self.rkd_knn_mode = rkd_knn_mode
+        self.rkd_knn_resolution = rkd_knn_resolution
+        self.rkd_knn_radius = rkd_knn_radius
+        self.rkd_knn_candidate_block = rkd_knn_candidate_block
+        self.rkd_knn_robust_quantile = rkd_knn_robust_quantile
         self.rkd_regularization = rkd_regularization
         self.rkd_numeric_safe = rkd_numeric_safe
         self.rkd_condition_max = rkd_condition_max
@@ -191,6 +201,11 @@ class ReliableMotionAwareCoefficient(nn.Module):
         rkd_knn_k=8,
         rkd_knn_window=32,
         rkd_query_chunk=8192,
+        rkd_knn_mode="legacy_window",
+        rkd_knn_resolution=256,
+        rkd_knn_radius=1,
+        rkd_knn_candidate_block=4096,
+        rkd_knn_robust_quantile=0.001,
         rkd_regularization=1e-4,
         rkd_numeric_safe=False,
         rkd_condition_max=1e8,
@@ -212,6 +227,11 @@ class ReliableMotionAwareCoefficient(nn.Module):
         self.rkd_knn_k = rkd_knn_k
         self.rkd_knn_window = rkd_knn_window
         self.rkd_query_chunk = rkd_query_chunk
+        self.rkd_knn_mode = rkd_knn_mode
+        self.rkd_knn_resolution = rkd_knn_resolution
+        self.rkd_knn_radius = rkd_knn_radius
+        self.rkd_knn_candidate_block = rkd_knn_candidate_block
+        self.rkd_knn_robust_quantile = rkd_knn_robust_quantile
         self.rkd_regularization = rkd_regularization
         self.rkd_numeric_safe = rkd_numeric_safe
         self.rkd_condition_max = rkd_condition_max

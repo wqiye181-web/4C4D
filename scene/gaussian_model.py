@@ -352,6 +352,19 @@ class GaussianModel:
                 resolution=getattr(self.coefficient, "voxel_resolution", 64),
                 window=getattr(self.coefficient, "rkd_knn_window", 32),
                 query_chunk=getattr(self.coefficient, "rkd_query_chunk", 8192),
+                knn_mode=getattr(
+                    self.coefficient, "rkd_knn_mode", "legacy_window"
+                ),
+                knn_resolution=getattr(
+                    self.coefficient, "rkd_knn_resolution", 256
+                ),
+                knn_radius=getattr(self.coefficient, "rkd_knn_radius", 1),
+                knn_candidate_block=getattr(
+                    self.coefficient, "rkd_knn_candidate_block", 4096
+                ),
+                knn_robust_quantile=getattr(
+                    self.coefficient, "rkd_knn_robust_quantile", 0.001
+                ),
                 regularization=getattr(
                     self.coefficient, "rkd_regularization", 1e-4
                 ),

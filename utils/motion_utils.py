@@ -87,6 +87,218 @@ def voxel_knn_indices(
     return result
 
 
+@torch.no_grad()
+def robust_voxel_knn_indices(
+    points,
+    k=8,
+    resolution=256,
+    radius=1,
+    query_chunk=2048,
+    candidate_block=4096,
+    fallback_chunk=16,
+    robust_quantile=0.001,
+    include_self=True,
+):
+    """Exact top-k over all candidates in a robust voxel neighborhood.
+
+    Voxel bounds use symmetric tail quantiles so a small number of spatial
+    outliers cannot collapse most Gaussians into a few enormous cells.
+    Candidate blocks never materialize a full N x N matrix. Queries whose
+    local cells contain fewer than k admissible points fall back to a chunked
+    global exact search.
+    """
+    n = int(points.shape[0])
+    k = max(1, min(int(k), n))
+    if n == 0:
+        return torch.empty((0, 0), dtype=torch.long, device=points.device)
+    if n == 1:
+        return torch.zeros((1, 1), dtype=torch.long, device=points.device)
+
+    points = points.detach()
+    resolution = max(2, int(resolution))
+    radius = max(1, int(radius))
+    query_chunk = max(1, int(query_chunk))
+    candidate_block = max(1, int(candidate_block))
+    fallback_chunk = max(1, int(fallback_chunk))
+
+    rank = max(0, int(robust_quantile * n) - 1)
+    lower = []
+    upper = []
+    for axis in range(3):
+        sorted_axis = points[:, axis]
+        low_rank = min(rank + 1, n)
+        high_rank = max(1, n - rank)
+        lower.append(torch.kthvalue(sorted_axis, low_rank).values)
+        upper.append(torch.kthvalue(sorted_axis, high_rank).values)
+    lower = torch.stack(lower)
+    upper = torch.stack(upper)
+    extent = (upper - lower).clamp_min(1e-6)
+
+    normalized = (points - lower) / extent
+    cells_xyz = torch.clamp(
+        torch.floor(normalized * (resolution - 1)).long(),
+        0,
+        resolution - 1,
+    )
+    cells = (
+        cells_xyz[:, 0] * resolution * resolution
+        + cells_xyz[:, 1] * resolution
+        + cells_xyz[:, 2]
+    )
+    unique_cells, inverse = torch.unique(cells, return_inverse=True)
+    counts = torch.bincount(inverse, minlength=unique_cells.numel())
+    starts = counts.cumsum(dim=0) - counts
+    order = torch.argsort(cells, stable=True)
+
+    offsets = torch.cartesian_prod(
+        torch.arange(-radius, radius + 1, device=points.device),
+        torch.arange(-radius, radius + 1, device=points.device),
+        torch.arange(-radius, radius + 1, device=points.device),
+    )
+    result = torch.empty((n, k), dtype=torch.long, device=points.device)
+    points_square = points.square().sum(dim=1)
+
+    def exact_global(query):
+        output = torch.empty(
+            (query.numel(), k), dtype=torch.long, device=points.device
+        )
+        for start in range(0, query.numel(), fallback_chunk):
+            end = min(start + fallback_chunk, query.numel())
+            current = query[start:end]
+            distance = (
+                points_square[current, None]
+                + points_square[None]
+                - 2.0 * points[current] @ points.transpose(0, 1)
+            ).clamp_min(0.0)
+            if not include_self:
+                distance[
+                    torch.arange(current.numel(), device=points.device),
+                    current,
+                ] = float("inf")
+            output[start:end] = torch.topk(
+                distance, k=k, dim=1, largest=False, sorted=True
+            ).indices
+        return output
+
+    for start in range(0, n, query_chunk):
+        end = min(start + query_chunk, n)
+        query = torch.arange(start, end, device=points.device)
+        query_cells = cells_xyz[query]
+        slots = k - 1 if include_self else k
+        if include_self:
+            best_indices = query[:, None]
+            best_distance = torch.zeros(
+                (query.numel(), 1), dtype=points.dtype, device=points.device
+            )
+        else:
+            best_indices = torch.empty(
+                (query.numel(), slots), dtype=torch.long, device=points.device
+            )
+            best_distance = torch.full(
+                (query.numel(), slots),
+                float("inf"),
+                dtype=points.dtype,
+                device=points.device,
+            )
+
+        for offset in offsets:
+            neighbor_cells = query_cells + offset
+            valid_cell = (
+                (neighbor_cells >= 0)
+                & (neighbor_cells < resolution)
+            ).all(dim=1)
+            neighbor_cells = neighbor_cells.clamp(0, resolution - 1)
+            neighbor_codes = (
+                neighbor_cells[:, 0] * resolution * resolution
+                + neighbor_cells[:, 1] * resolution
+                + neighbor_cells[:, 2]
+            )
+            positions = torch.searchsorted(unique_cells, neighbor_codes)
+            found = positions < unique_cells.numel()
+            positions = positions.clamp_max(unique_cells.numel() - 1)
+            matched = found & (unique_cells[positions] == neighbor_codes)
+            cell_counts = torch.where(
+                valid_cell & matched,
+                counts[positions],
+                torch.zeros_like(counts[positions]),
+            )
+            max_count = int(cell_counts.max())
+            if max_count == 0:
+                continue
+            cell_starts = starts[positions]
+            for block_start in range(0, max_count, candidate_block):
+                block_size = min(candidate_block, max_count - block_start)
+                relative = torch.arange(
+                    block_start,
+                    block_start + block_size,
+                    device=points.device,
+                )
+                gather_position = (
+                    cell_starts[:, None] + relative[None, :]
+                )
+                valid = (
+                    valid_cell[:, None]
+                    & matched[:, None]
+                    & (relative[None, :] < cell_counts[:, None])
+                )
+                candidate = order[
+                    gather_position.clamp(0, n - 1)
+                ]
+                candidate_distance = (
+                    points_square[query, None]
+                    + points_square[candidate]
+                    - 2.0
+                    * (
+                        points[query, None]
+                        * points[candidate]
+                    ).sum(dim=-1)
+                ).clamp_min(0.0)
+                reject = ~valid | candidate.eq(query[:, None])
+                candidate_distance = candidate_distance.masked_fill(
+                    reject, float("inf")
+                )
+                if slots == 0:
+                    continue
+                gathered_distance = torch.cat(
+                    (best_distance, candidate_distance), dim=1
+                )
+                gathered_indices = torch.cat(
+                    (best_indices, candidate), dim=1
+                )
+                best_distance, selected = torch.topk(
+                    gathered_distance, k=slots, dim=1, largest=False
+                )
+                best_indices = gathered_indices.gather(1, selected)
+
+        if include_self:
+            if slots > 0:
+                best_indices = torch.cat((query[:, None], best_indices), dim=1)
+                best_distance = torch.cat(
+                    (
+                        torch.zeros(
+                            (query.numel(), 1),
+                            dtype=points.dtype,
+                            device=points.device,
+                        ),
+                        best_distance,
+                    ),
+                    dim=1,
+                )
+        incomplete = ~torch.isfinite(best_distance[:, -1])
+        if bool(incomplete.any()):
+            fallback_query = query[incomplete]
+            best_indices[incomplete] = exact_global(fallback_query)
+        complete = ~incomplete
+        if bool(complete.any()):
+            ordering = torch.argsort(
+                best_distance[complete], dim=1, stable=True
+            )
+            best_indices[complete] = best_indices[complete].gather(1, ordering)
+        result[start:end] = best_indices
+
+    return result
+
+
 def _cross(a, b):
     return torch.cross(a, b, dim=-1)
 
@@ -109,6 +321,11 @@ def rigid_motion_descriptors(
     resolution=64,
     window=32,
     query_chunk=8192,
+    knn_mode="legacy_window",
+    knn_resolution=256,
+    knn_radius=1,
+    knn_candidate_block=4096,
+    knn_robust_quantile=0.001,
     regularization=1e-4,
     eps=1e-6,
     numeric_safe=False,
@@ -132,13 +349,26 @@ def rigid_motion_descriptors(
         )
         return torch.cat((speed, points.new_zeros((1, 2))), dim=1)
 
-    knn = voxel_knn_indices(
-        points,
-        k=k,
-        resolution=resolution,
-        window=window,
-        query_chunk=query_chunk,
-    )
+    if knn_mode == "robust_cells":
+        knn = robust_voxel_knn_indices(
+            points,
+            k=k,
+            resolution=knn_resolution,
+            radius=knn_radius,
+            query_chunk=query_chunk,
+            candidate_block=knn_candidate_block,
+            robust_quantile=knn_robust_quantile,
+        )
+    elif knn_mode == "legacy_window":
+        knn = voxel_knn_indices(
+            points,
+            k=k,
+            resolution=resolution,
+            window=window,
+            query_chunk=query_chunk,
+        )
+    else:
+        raise ValueError(f"Unknown KNN mode: {knn_mode}")
     n = points.shape[0]
     output = points.new_empty((n, 3))
     identity = torch.eye(3, dtype=points.dtype, device=points.device)

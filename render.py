@@ -56,6 +56,11 @@ def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot
             rkd_knn_k=decay_args.rkd_knn_k,
             rkd_knn_window=decay_args.rkd_knn_window,
             rkd_query_chunk=decay_args.rkd_query_chunk,
+            rkd_knn_mode=decay_args.rkd_knn_mode,
+            rkd_knn_resolution=decay_args.rkd_knn_resolution,
+            rkd_knn_radius=decay_args.rkd_knn_radius,
+            rkd_knn_candidate_block=decay_args.rkd_knn_candidate_block,
+            rkd_knn_robust_quantile=decay_args.rkd_knn_robust_quantile,
             rkd_regularization=decay_args.rkd_regularization,
             rkd_numeric_safe=decay_args.rkd_numeric_safe,
             rkd_condition_max=decay_args.rkd_condition_max,
@@ -210,6 +215,15 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_knn_k", type=int, default=8)
     parser.add_argument("--rkd_knn_window", type=int, default=32)
     parser.add_argument("--rkd_query_chunk", type=int, default=8192)
+    parser.add_argument(
+        "--rkd_knn_mode",
+        choices=("legacy_window", "robust_cells"),
+        default="legacy_window",
+    )
+    parser.add_argument("--rkd_knn_resolution", type=int, default=256)
+    parser.add_argument("--rkd_knn_radius", type=int, default=1)
+    parser.add_argument("--rkd_knn_candidate_block", type=int, default=4096)
+    parser.add_argument("--rkd_knn_robust_quantile", type=float, default=0.001)
     parser.add_argument("--rkd_regularization", type=float, default=1e-4)
     parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
     parser.add_argument("--rkd_condition_max", type=float, default=1e8)
