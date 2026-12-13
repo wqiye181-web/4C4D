@@ -53,7 +53,8 @@ def jaccard(reference, candidate):
 
 
 def assert_valid(indices, count, k, include_self):
-    assert indices.shape == (count, min(k, count))
+    expected_k = min(k, count if include_self else max(count - 1, 0))
+    assert indices.shape == (count, expected_k)
     assert torch.isfinite(indices.float()).all()
     assert (indices >= 0).all() and (indices < count).all()
     if include_self:
@@ -121,7 +122,7 @@ def correctness_tests(device):
         radius=1,
         include_self=False,
     )
-    assert edge_result.shape == (3, 3)
+    assert edge_result.shape == (3, 2)
     assert not edge_result.eq(
         torch.arange(3, device=device)[:, None]
     ).any()

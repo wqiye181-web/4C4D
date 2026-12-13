@@ -26,9 +26,11 @@ def voxel_knn_indices(
     candidate graph from the current positions avoids that failure mode.
     """
     n = points.shape[0]
-    k = max(1, min(int(k), n))
+    k = min(int(k), n if include_self else max(n - 1, 0))
     if n == 0:
         return torch.empty((0, 0), dtype=torch.long, device=points.device)
+    if k == 0:
+        return torch.empty((n, 0), dtype=torch.long, device=points.device)
     if n == 1:
         return torch.zeros((1, 1), dtype=torch.long, device=points.device)
 
