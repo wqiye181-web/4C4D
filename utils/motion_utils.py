@@ -397,6 +397,7 @@ def rigid_motion_descriptors(
     knn_radius=1,
     knn_candidate_block=4096,
     knn_robust_quantile=0.001,
+    knn_indices=None,
     regularization=1e-4,
     eps=1e-6,
     numeric_safe=False,
@@ -420,7 +421,13 @@ def rigid_motion_descriptors(
         )
         return torch.cat((speed, points.new_zeros((1, 2))), dim=1)
 
-    if knn_mode == "robust_cells":
+    if knn_indices is not None:
+        if knn_indices.shape != (points.shape[0], min(k, points.shape[0])):
+            raise ValueError(
+                "precomputed KNN shape does not match points and k"
+            )
+        knn = knn_indices
+    elif knn_mode == "robust_cells":
         knn = robust_voxel_knn_indices(
             points,
             k=k,

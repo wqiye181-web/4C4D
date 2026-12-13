@@ -41,9 +41,19 @@ def statistics_and_confidence_tests(device):
     count = 64
     steps = 400
     sigma = 0.01
+    stationary_clean = torch.zeros(
+        (steps, count, 3), device=device
+    )
     stationary = torch.randn(
         (steps, count, 3), generator=generator
     ).to(device) * sigma
+    low_speed = (
+        torch.tensor([0.005, 0.0, 0.0], device=device)[None, None]
+        + torch.randn(
+            (steps, count, 3), generator=generator
+        ).to(device)
+        * sigma
+    )
     moving = (
         torch.tensor([0.1, 0.0, 0.0], device=device)[None, None]
         + torch.randn(
@@ -71,7 +81,9 @@ def statistics_and_confidence_tests(device):
     zero_var = torch.zeros((count, 3), device=device)
     results = {}
     for name, stream in (
+        ("stationary_clean", stationary_clean),
         ("stationary_noise", stationary),
+        ("low_speed_noise", low_speed),
         ("constant_motion_noise", moving),
         ("smooth_motion_noise", smooth),
     ):
@@ -95,12 +107,17 @@ def statistics_and_confidence_tests(device):
         }
 
     assert results["stationary_noise"]["negative_variance"] == 0
+    assert results["stationary_clean"]["reliability"] > 0.999
     assert abs(
         results["stationary_noise"]["variance"] / (sigma ** 2) - 1.0
     ) < 0.25
     assert (
         results["constant_motion_noise"]["reliability"]
         > results["stationary_noise"]["reliability"] + 0.5
+    )
+    assert (
+        results["constant_motion_noise"]["reliability"]
+        > results["low_speed_noise"]["reliability"] + 0.5
     )
     assert (
         results["smooth_motion_noise"]["reliability"]
