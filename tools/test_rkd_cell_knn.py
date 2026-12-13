@@ -125,6 +125,21 @@ def correctness_tests(device):
         torch.empty((0, 3), device=device), k=8
     ).shape == (0, 0)
     assert robust_voxel_knn_indices(edge[:1], k=8).shape == (1, 1)
+    subset = torch.tensor([0, 7, 31, 127], device=device)
+    full_result = robust_voxel_knn_indices(
+        points,
+        k=8,
+        resolution=256,
+        radius=4,
+    )
+    subset_result = robust_voxel_knn_indices(
+        points,
+        k=8,
+        resolution=256,
+        radius=4,
+        query_indices=subset,
+    )
+    assert torch.equal(full_result[subset], subset_result)
     print("edge_cases: OK")
 
 

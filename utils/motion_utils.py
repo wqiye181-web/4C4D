@@ -98,6 +98,7 @@ def robust_voxel_knn_indices(
     fallback_chunk=16,
     robust_quantile=0.001,
     include_self=True,
+    query_indices=None,
 ):
     """Exact top-k over all candidates in a robust voxel neighborhood.
 
@@ -113,8 +114,20 @@ def robust_voxel_knn_indices(
         return torch.empty((0, 0), dtype=torch.long, device=points.device)
     if k == 0:
         return torch.empty((n, 0), dtype=torch.long, device=points.device)
+    if query_indices is None:
+        queries = torch.arange(n, device=points.device)
+    else:
+        queries = query_indices.reshape(-1).to(
+            device=points.device, dtype=torch.long
+        )
+        if queries.numel() == 0:
+            return torch.empty(
+                (0, k), dtype=torch.long, device=points.device
+            )
+        if int(queries.min()) < 0 or int(queries.max()) >= n:
+            raise ValueError("query_indices are outside the point set")
     if n == 1:
-        return torch.zeros((1, 1), dtype=torch.long, device=points.device)
+        return queries[:, None].clone()
 
     points = points.detach()
     resolution = max(2, int(resolution))
@@ -157,7 +170,9 @@ def robust_voxel_knn_indices(
         torch.arange(-radius, radius + 1, device=points.device),
         torch.arange(-radius, radius + 1, device=points.device),
     )
-    result = torch.empty((n, k), dtype=torch.long, device=points.device)
+    result = torch.empty(
+        (queries.numel(), k), dtype=torch.long, device=points.device
+    )
     def exact_global(query):
         output = torch.empty(
             (query.numel(), k), dtype=torch.long, device=points.device
@@ -176,9 +191,9 @@ def robust_voxel_knn_indices(
             ).indices
         return output
 
-    for start in range(0, n, query_chunk):
-        end = min(start + query_chunk, n)
-        query = torch.arange(start, end, device=points.device)
+    for start in range(0, queries.numel(), query_chunk):
+        end = min(start + query_chunk, queries.numel())
+        query = queries[start:end]
         query_cells = cells_xyz[query]
         slots = k - 1 if include_self else k
         if include_self:
