@@ -132,7 +132,22 @@ def gated_gradient_test(device):
     assert full_stats["base"] > 0
     assert full_stats["motion"] > 0
     assert full_stats["base_trunk"] > 0
-    assert full_stats["motion_trunk"] > 0
+    # A zero-initialized residual first learns its output matrix; the motion
+    # trunk receives gradient from the next update onward.
+    assert full_stats["motion_trunk"] == 0
+    full_confidence.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        full_confidence.motion_head.weight.normal_(mean=0.0, std=1e-3)
+        full_confidence.motion_head.bias.fill_(1e-3)
+    output = full_confidence(
+        opacity,
+        positions,
+        scales,
+        motion,
+        confidence=torch.ones((512, 1), device=device),
+    )
+    output.mean().backward()
+    assert _grad_norm(full_confidence.trunk[0].weight) > 0
 
     legacy = _module(device, residual=False)
     output = legacy(
