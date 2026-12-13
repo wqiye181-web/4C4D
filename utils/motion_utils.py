@@ -17,6 +17,7 @@ def voxel_knn_indices(
     resolution=64,
     window=32,
     query_chunk=8192,
+    profiler=None,
 ):
     """Approximate KNN over a sorted voxel grid.
 
@@ -32,6 +33,8 @@ def voxel_knn_indices(
     if n == 1:
         return torch.zeros((1, 1), dtype=torch.long, device=points.device)
 
+    if profiler is not None:
+        profiler.record_start("grid_build")
     points = points.detach()
     xyz_min = points.min(dim=0).values
     xyz_max = points.max(dim=0).values
@@ -48,6 +51,8 @@ def voxel_knn_indices(
     order = torch.argsort(cells, stable=True)
     rank = torch.empty(n, dtype=torch.long, device=points.device)
     rank[order] = torch.arange(n, device=points.device)
+    if profiler is not None:
+        profiler.record_end("grid_build")
 
     offsets = torch.arange(
         -window, window + 1, device=points.device, dtype=torch.long
@@ -58,6 +63,8 @@ def voxel_knn_indices(
     for start in range(0, n, query_chunk):
         end = min(start + query_chunk, n)
         query = torch.arange(start, end, device=points.device)
+        if profiler is not None:
+            profiler.record_start("neighbor_gather")
         sorted_pos = rank[query, None] + offsets[None]
         in_range = (sorted_pos >= 0) & (sorted_pos < n)
         safe_pos = torch.clamp(sorted_pos, 0, n - 1)
@@ -73,6 +80,9 @@ def voxel_knn_indices(
         candidate_points = points[candidates.reshape(-1)].reshape(
             candidates.shape[0], candidates.shape[1], 3
         )
+        if profiler is not None:
+            profiler.record_end("neighbor_gather")
+            profiler.record_start("distance_topk")
         distance = (
             candidate_points - points[query, None, :]
         ).pow(2).sum(dim=-1)
@@ -83,6 +93,8 @@ def voxel_knn_indices(
 
         _, topk = torch.topk(distance, k=k, dim=1, largest=False, sorted=True)
         result[start:end] = candidates.gather(1, topk)
+        if profiler is not None:
+            profiler.record_end("distance_topk")
 
     return result
 
@@ -99,6 +111,7 @@ def robust_voxel_knn_indices(
     robust_quantile=0.001,
     include_self=True,
     query_indices=None,
+    profiler=None,
 ):
     """Exact top-k over all candidates in a robust voxel neighborhood.
 
@@ -136,6 +149,8 @@ def robust_voxel_knn_indices(
     candidate_block = max(1, int(candidate_block))
     fallback_chunk = max(1, int(fallback_chunk))
 
+    if profiler is not None:
+        profiler.record_start("grid_build")
     rank = max(0, int(robust_quantile * n) - 1)
     lower = []
     upper = []
@@ -164,6 +179,8 @@ def robust_voxel_knn_indices(
     counts = torch.bincount(inverse, minlength=unique_cells.numel())
     starts = counts.cumsum(dim=0) - counts
     order = torch.argsort(cells, stable=True)
+    if profiler is not None:
+        profiler.record_end("grid_build")
 
     offsets = torch.cartesian_prod(
         torch.arange(-radius, radius + 1, device=points.device),
@@ -177,6 +194,8 @@ def robust_voxel_knn_indices(
         output = torch.empty(
             (query.numel(), k), dtype=torch.long, device=points.device
         )
+        if profiler is not None:
+            profiler.record_start("exact_fallback")
         for start in range(0, query.numel(), fallback_chunk):
             end = min(start + fallback_chunk, query.numel())
             current = query[start:end]
@@ -189,6 +208,8 @@ def robust_voxel_knn_indices(
             output[start:end] = torch.topk(
                 distance, k=k, dim=1, largest=False, sorted=True
             ).indices
+        if profiler is not None:
+            profiler.record_end("exact_fallback")
         return output
 
     for start in range(0, queries.numel(), query_chunk):
@@ -213,6 +234,8 @@ def robust_voxel_knn_indices(
             )
 
         for offset in offsets:
+            if profiler is not None:
+                profiler.record_start("neighbor_gather")
             neighbor_cells = query_cells + offset
             valid_cell = (
                 (neighbor_cells >= 0)
@@ -255,6 +278,10 @@ def robust_voxel_knn_indices(
                 candidate = order[
                     gather_position.clamp(0, n - 1)
                 ]
+                if profiler is not None:
+                    profiler.record_end("neighbor_gather")
+                    if slots > 0:
+                        profiler.record_start("distance_topk")
                 candidate_distance = (
                     points[query, None] - points[candidate]
                 ).square().sum(dim=-1)
@@ -299,6 +326,8 @@ def robust_voxel_knn_indices(
                     gathered_distance, k=slots, dim=1, largest=False
                 )
                 best_indices = gathered_indices.gather(1, selected)
+                if profiler is not None:
+                    profiler.record_end("distance_topk")
 
         if include_self:
             if slots > 0:
@@ -413,6 +442,7 @@ def rigid_motion_descriptors(
     knn_candidate_block=4096,
     knn_robust_quantile=0.001,
     knn_indices=None,
+    profiler=None,
     regularization=1e-4,
     eps=1e-6,
     numeric_safe=False,
@@ -451,6 +481,7 @@ def rigid_motion_descriptors(
             query_chunk=query_chunk,
             candidate_block=knn_candidate_block,
             robust_quantile=knn_robust_quantile,
+            profiler=profiler,
         )
     elif knn_mode == "legacy_window":
         knn = voxel_knn_indices(
@@ -459,12 +490,15 @@ def rigid_motion_descriptors(
             resolution=resolution,
             window=window,
             query_chunk=query_chunk,
+            profiler=profiler,
         )
     else:
         raise ValueError(f"Unknown KNN mode: {knn_mode}")
     n = points.shape[0]
     output = points.new_empty((n, 3))
     identity = torch.eye(3, dtype=points.dtype, device=points.device)
+    if profiler is not None:
+        profiler.record_start("rkd_solve")
 
     for start in range(0, n, query_chunk):
         end = min(start + query_chunk, n)
@@ -599,6 +633,8 @@ def rigid_motion_descriptors(
             (speed, rotation_magnitude, nonrigid), dim=1
         )
 
+    if profiler is not None:
+        profiler.record_end("rkd_solve")
     return output
 
 

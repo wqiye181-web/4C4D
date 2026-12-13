@@ -307,7 +307,7 @@ class GaussianModel:
             t = self.get_t[mask]
         return torch.exp(-0.5*(t-timestamp)**2/sigma)
 
-    def get_motion_descriptors(self, timestamp, mask=None):
+    def get_motion_descriptors(self, timestamp, mask=None, iteration=-1):
         """Return current Gaussian centers, analytic velocities and local divergence.
 
         All quantities are derived from the 4D Gaussian parameters. The local
@@ -347,6 +347,31 @@ class GaussianModel:
 
         use_rkd = bool(getattr(self.coefficient, "use_rkd", False))
         if use_rkd:
+            knn_profiler = getattr(self.coefficient, "rkd_profiler", None)
+            if (
+                knn_profiler is not None
+                and knn_profiler.should_profile(iteration)
+            ):
+                temporal_active = (
+                    self.get_marginal_t(timestamp)[:, 0] > 0.05
+                ).sum().item()
+                if not knn_profiler.begin(
+                    iteration,
+                    self._xyz.shape[0],
+                    int(temporal_active),
+                    current_xyz.shape[0],
+                    getattr(self.coefficient, "rkd_knn_k", 8),
+                    getattr(
+                        self.coefficient,
+                        "rkd_knn_mode",
+                        "legacy_window",
+                    ),
+                ):
+                    knn_profiler = None
+                else:
+                    knn_profiler.record_start("total_knn")
+            else:
+                knn_profiler = None
             motion = rigid_motion_descriptors(
                 current_xyz,
                 velocity,
@@ -376,7 +401,11 @@ class GaussianModel:
                 condition_max=float(
                     getattr(self.coefficient, "rkd_condition_max", 1e8)
                 ),
+                profiler=knn_profiler,
             )
+            if knn_profiler is not None:
+                knn_profiler.record_end("total_knn")
+                knn_profiler.finish()
         else:
             speed = torch.linalg.norm(velocity, dim=1, keepdim=True)
             divergence = torch.zeros_like(speed)
@@ -1455,7 +1484,7 @@ class GaussianModel:
             active_opacity = self.opacity_activation(self._opacity[active_indices])
             active_scales = self.get_scaling_xyzt[active_indices]
             current_xyz, velocity, motion = self.get_motion_descriptors(
-                timestamp, active_indices
+                timestamp, active_indices, iteration=iteration
             )
             self.last_active_indices = active_indices.detach()
             self.last_current_xyz = current_xyz.detach()

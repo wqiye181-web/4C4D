@@ -18,6 +18,7 @@ from lpipsPyTorch import LPIPS
 from module import Coefficient, MotionAwareCoefficient, ReliableMotionAwareCoefficient
 from scene import GaussianModel, Scene
 from utils.image_utils import psnr
+from utils.rkd_profiler import RKDKNNProfiler
 
 
 def merge_config(args, config):
@@ -89,6 +90,9 @@ def main():
     parser.add_argument("--rkd_knn_radius", type=int, default=1)
     parser.add_argument("--rkd_knn_candidate_block", type=int, default=4096)
     parser.add_argument("--rkd_knn_robust_quantile", type=float, default=0.001)
+    parser.add_argument("--profile_rkd_knn", action="store_true", default=False)
+    parser.add_argument("--rkd_profile_iterations", type=int, default=50)
+    parser.add_argument("--rkd_profile_output", type=str, default="")
     parser.add_argument("--rkd_regularization", type=float, default=1e-4)
     parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
     parser.add_argument("--rkd_condition_max", type=float, default=1e8)
@@ -181,6 +185,17 @@ def main():
         coefficient.uandf_stability_gamma = args.uandf_stability_gamma
         coefficient.uandf_stability_deadzone = args.uandf_stability_deadzone
         coefficient.uandf_speed_floor = args.uandf_speed_floor
+        if args.profile_rkd_knn:
+            if not args.use_rkd:
+                raise ValueError("--profile_rkd_knn requires --use_rkd")
+            coefficient.rkd_profiler = RKDKNNProfiler(
+                max_iterations=args.rkd_profile_iterations,
+                output_path=args.rkd_profile_output
+                or os.path.join(
+                    os.path.dirname(args.output),
+                    "rkd_knn_profile.json",
+                ),
+            )
 
     gaussians = GaussianModel(
         dataset.sh_degree,

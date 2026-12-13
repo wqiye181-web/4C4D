@@ -19,6 +19,7 @@ import torch
 from gaussian_renderer import render
 import sys
 from scene import Scene, GaussianModel
+from utils.rkd_profiler import RKDKNNProfiler
 from utils.general_utils import safe_state
 import uuid
 from argparse import ArgumentParser, Namespace
@@ -93,6 +94,16 @@ def validation(dataset, name, pipe, checkpoint, gaussian_dim, time_duration, rot
         coefficient.uandf_stability_gamma = decay_args.uandf_stability_gamma
         coefficient.uandf_stability_deadzone = decay_args.uandf_stability_deadzone
         coefficient.uandf_speed_floor = decay_args.uandf_speed_floor
+        if decay_args.profile_rkd_knn:
+            if not decay_args.use_rkd:
+                raise ValueError("--profile_rkd_knn requires --use_rkd")
+            coefficient.rkd_profiler = RKDKNNProfiler(
+                max_iterations=decay_args.rkd_profile_iterations,
+                output_path=decay_args.rkd_profile_output
+                or os.path.join(
+                    dataset.model_path, "rkd_knn_profile.json"
+                ),
+            )
 
     gaussians = GaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, 
                               rot_4d=rot_4d, force_sh_3d=force_sh_3d, sh_degree_t=2 if pipe.eval_shfs_4d else 0)
@@ -226,6 +237,9 @@ if __name__ == "__main__":
     parser.add_argument("--rkd_knn_radius", type=int, default=1)
     parser.add_argument("--rkd_knn_candidate_block", type=int, default=4096)
     parser.add_argument("--rkd_knn_robust_quantile", type=float, default=0.001)
+    parser.add_argument("--profile_rkd_knn", action="store_true", default=False)
+    parser.add_argument("--rkd_profile_iterations", type=int, default=50)
+    parser.add_argument("--rkd_profile_output", type=str, default="")
     parser.add_argument("--rkd_regularization", type=float, default=1e-4)
     parser.add_argument("--rkd_numeric_safe", action="store_true", default=False)
     parser.add_argument("--rkd_condition_max", type=float, default=1e8)
