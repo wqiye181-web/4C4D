@@ -323,6 +323,8 @@ def robust_voxel_knn_indices(
                 best_distance[complete], dim=1, stable=True
             )
             best_indices[complete] = best_indices[complete].gather(1, ordering)
+        if include_self:
+            best_indices[:, 0] = query
         result[start:end] = best_indices
 
     return result
