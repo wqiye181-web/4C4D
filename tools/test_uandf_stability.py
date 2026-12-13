@@ -17,9 +17,13 @@ def simulate_stream(
     mean = initial_mean.clone()
     variance = initial_variance.clone()
     previous = velocities[0].clone()
-    innovation = torch.zeros((velocities.shape[1], 1))
+    innovation = torch.zeros(
+        (velocities.shape[1], 1), device=velocities.device
+    )
     initialized = torch.zeros(
-        (velocities.shape[1], 1), dtype=torch.bool
+        (velocities.shape[1], 1),
+        dtype=torch.bool,
+        device=velocities.device,
     )
     for velocity in velocities:
         mean, variance, innovation, _ = stable_ema_velocity_statistics(
