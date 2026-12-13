@@ -86,8 +86,8 @@ def correctness_tests(device):
 
     clustered = torch.cat(
         (
-            torch.randn((3000, 3), device=device) * 0.02 - 1.0,
-            torch.randn((1000, 3), device=device) * 0.02 + 1.0,
+            torch.randn((3000, 3), device=device) * 0.002 - 1.0,
+            torch.randn((1000, 3), device=device) * 0.002 + 1.0,
             torch.tensor(
                 [[100.0, -200.0, 80.0], [-80.0, 160.0, -70.0]],
                 device=device,
