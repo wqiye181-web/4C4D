@@ -218,7 +218,9 @@ class ReliableMotionAwareCoefficient(nn.Module):
         self.uncertainty_ema = uncertainty_ema
         self.uandf_residual_motion_head = bool(uandf_residual_motion_head)
         self.autocast_dtype = (
-            torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            torch.bfloat16
+            if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+            else torch.float16
         )
 
         input_dim = 8 + self.motion_dim

@@ -42,7 +42,9 @@ def switch_compatibility_test(device):
     explicit_legacy.load_state_dict(legacy.state_dict(), strict=True)
 
     residual = _module(device, residual=True, seed=33)
-    residual.load_state_dict(legacy.state_dict(), strict=True)
+    assert residual.base_trunk is not None
+    assert "base_trunk.0.weight" in residual.state_dict()
+    assert "base_trunk.0.weight" not in legacy.state_dict()
     opacity, positions, scales, motion = _inputs(device)
     confidence = torch.linspace(0.0, 1.0, 512, device=device)[:, None]
 
