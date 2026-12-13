@@ -101,6 +101,7 @@ def correctness_tests(device):
         k=8,
         resolution=256,
         radius=4,
+        robust_quantile=0.01,
         query_chunk=512,
         candidate_block=1024,
     )
