@@ -65,8 +65,8 @@ def assert_valid(indices, count, k, include_self):
 
 
 def correctness_tests(device):
-    torch.manual_seed(19)
-    points = torch.randn((4096, 3), device=device)
+    generator = torch.Generator().manual_seed(19)
+    points = torch.randn((4096, 3), generator=generator).to(device)
     for include_self in (True, False):
         reference = exact_knn(points, 8, include_self=include_self)
         actual = robust_voxel_knn_indices(
@@ -85,17 +85,17 @@ def correctness_tests(device):
             f"uniform_include_self_{include_self}: jaccard={overlap:.6f}"
         )
 
+    generator = torch.Generator().manual_seed(29)
     clustered = torch.cat(
         (
-            torch.randn((3000, 3), device=device) * 0.002 - 1.0,
-            torch.randn((1000, 3), device=device) * 0.002 + 1.0,
+            torch.randn((3000, 3), generator=generator) * 0.002 - 1.0,
+            torch.randn((1000, 3), generator=generator) * 0.002 + 1.0,
             torch.tensor(
                 [[100.0, -200.0, 80.0], [-80.0, 160.0, -70.0]],
-                device=device,
             ),
         ),
         dim=0,
-    )
+    ).to(device)
     reference = exact_knn(clustered, 8, include_self=True)
     actual = robust_voxel_knn_indices(
         clustered,
