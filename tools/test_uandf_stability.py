@@ -199,7 +199,9 @@ def confidence_separation_tests(device):
         device=device,
     )
     gaussians._uandf_visibility_support[indices] = torch.tensor(
-        [[0.0], [1.0], [0.0]], device=device
+        [[0.0], [1.0], [0.0]],
+        device=device,
+        dtype=gaussians._uandf_visibility_support.dtype,
     )
     confidence, factors = gaussians.get_uandf_confidence(indices, 1)
     assert confidence[0] > 0.999
