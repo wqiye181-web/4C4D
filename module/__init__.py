@@ -273,7 +273,7 @@ class ReliableMotionAwareCoefficient(nn.Module):
         motion_logits = self.motion_head(torch.cat((shared, motion), dim=1))
         base_logits = self.base_head(shared)
         if self.uandf_residual_motion_head:
-            return base_logits, motion_logits
+            return motion_logits, base_logits
         return torch.sigmoid(motion_logits), torch.sigmoid(base_logits)
 
     def _forward_mlp(self, inputs, motion):
