@@ -139,7 +139,7 @@ def benchmark(device, points):
     cluster_centers = torch.randint(
         -4,
         5,
-        (points, 1, 3),
+        (points, 3),
         device=device,
     ).float()
     xyz = clusters + cluster_centers
