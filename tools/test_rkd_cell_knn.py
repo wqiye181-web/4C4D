@@ -128,7 +128,7 @@ def correctness_tests(device):
     print("edge_cases: OK")
 
 
-def benchmark(device, points):
+def benchmark(device, points, radius):
     torch.manual_seed(23)
     clusters = torch.randn((points, 3), device=device) * 0.03
     cluster_centers = torch.randint(
@@ -142,7 +142,7 @@ def benchmark(device, points):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
-    robust = robust_voxel_knn_indices(xyz, k=8, resolution=256, radius=4)
+    robust = robust_voxel_knn_indices(xyz, k=8, resolution=256, radius=radius)
     if device.type == "cuda":
         torch.cuda.synchronize()
     robust_seconds = time.perf_counter() - started
@@ -179,10 +179,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--benchmark-points", type=int, default=100000)
+    parser.add_argument("--radius", type=int, default=1)
     args = parser.parse_args()
     device = torch.device(args.device)
     correctness_tests(device)
-    benchmark(device, args.benchmark_points)
+    benchmark(device, args.benchmark_points, args.radius)
     print("all_rkd_cell_knn_tests: OK")
 
 
