@@ -168,6 +168,29 @@ def state_sync_tests(device):
         if mode == "separated_motion":
             assert "velocity_prev" in state
             assert "velocity_innovation_ema" in state
+
+        gaussians._xyz = torch.nn.Parameter(
+            torch.randn((12, 3), device=device, requires_grad=True)
+        )
+        gaussians._extend_uandf_state(
+            torch.tensor([0, 1, 2, 3], device=device)
+        )
+        extended_state = gaussians._append_uandf_state(
+            tuple(range(21))
+        )[-1]
+        for value in extended_state.values():
+            if torch.is_tensor(value):
+                assert value.shape[0] == 12
+
+        keep = torch.ones(12, dtype=torch.bool, device=device)
+        keep[1:4] = False
+        gaussians._prune_uandf_state(keep)
+        pruned_state = gaussians._append_uandf_state(
+            tuple(range(21))
+        )[-1]
+        for value in pruned_state.values():
+            if torch.is_tensor(value):
+                assert value.shape[0] == 9
     print("state_sync_modes: OK")
 
 
