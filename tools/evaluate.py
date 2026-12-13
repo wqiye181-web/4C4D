@@ -60,6 +60,7 @@ def main():
     parser.add_argument("--num_pts", type=int, default=300000)
     parser.add_argument("--num_pts_ratio", type=float, default=1.0)
     parser.add_argument("--max_images", type=int, default=-1)
+    parser.add_argument("--start_image", type=int, default=0)
     parser.add_argument("--save_images", action="store_true")
     parser.add_argument("--skip_dssim", action="store_true")
     parser.add_argument("--tau_output", type=str, default="")
@@ -249,8 +250,13 @@ def main():
     cameras = scene.getTestCameras()
     if len(cameras) == 0:
         raise RuntimeError("No test cameras were selected")
+    start_image = max(0, int(args.start_image))
+    end_image = len(cameras.viewpoint_stack)
     if args.max_images > 0:
-        cameras.viewpoint_stack = cameras.viewpoint_stack[: args.max_images]
+        end_image = min(end_image, start_image + args.max_images)
+    if start_image >= len(cameras.viewpoint_stack):
+        raise RuntimeError("--start_image is outside the test camera list")
+    cameras.viewpoint_stack = cameras.viewpoint_stack[start_image:end_image]
 
     lpips_model = None
     image_dir = os.path.join(os.path.dirname(args.output), "renders")
@@ -266,7 +272,8 @@ def main():
     torch.cuda.reset_peak_memory_stats()
 
     with torch.no_grad():
-        for index, (gt_image, camera) in enumerate(tqdm(cameras, ncols=80)):
+        for local_index, (gt_image, camera) in enumerate(tqdm(cameras, ncols=80)):
+            index = start_image + local_index
             gt_image = gt_image.cuda()
             camera = camera.cuda()
             # opacity_decay() updates the base opacity for training.  At
@@ -319,6 +326,8 @@ def main():
 
     result = {
         "checkpoint_iteration": int(iteration),
+        "start_image": start_image,
+        "end_image": end_image,
         "num_images": len(values_psnr),
         "PSNR": torch.stack(values_psnr).mean().item(),
         "DSSIM1": (
