@@ -167,6 +167,49 @@ def state_sync_tests(device):
     print("state_sync_modes: OK")
 
 
+def confidence_separation_tests(device):
+    coefficient = ReliableMotionAwareCoefficient(
+        use_rkd=True,
+        uandf_warmup_from=0,
+        uandf_warmup_iters=1,
+        uandf_confidence_mode="separated_motion",
+    )
+    coefficient.photo_residual_init = 0.01
+    coefficient.visibility_support_init = 0.75
+    gaussians = GaussianModel(
+        3,
+        gaussian_dim=4,
+        time_duration=[0.0, 10.0],
+        rot_4d=True,
+        coefficient=coefficient,
+    )
+    gaussians._xyz = torch.nn.Parameter(
+        torch.randn((3, 3), device=device, requires_grad=True)
+    )
+    gaussians._ensure_uandf_state(3)
+    indices = torch.arange(3, device=device)
+    gaussians._uandf_initialized.fill_(True)
+
+    gaussians._uandf_velocity_ema[indices] = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.1, 0.0, 0.0]],
+        device=device,
+    )
+    gaussians._uandf_velocity_innovation_ema[indices] = torch.tensor(
+        [[0.0], [1e-4], [1e-4]],
+        device=device,
+    )
+    gaussians._uandf_visibility_support[indices] = torch.tensor(
+        [[0.0], [1.0], [0.0]], device=device
+    )
+    confidence, factors = gaussians.get_uandf_confidence(indices, 1)
+    assert confidence[0] > 0.999
+    assert confidence[1] < 0.001
+    assert confidence[2] > 0.9
+    assert torch.equal(confidence, factors["motion_reliability"])
+    assert not torch.equal(confidence, factors["visibility"])
+    print("confidence_separation: OK")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu")
@@ -174,6 +217,7 @@ def main():
     device = torch.device(args.device)
     statistics_and_confidence_tests(device)
     state_sync_tests(device)
+    confidence_separation_tests(device)
     print("all_uandf_stability_tests: OK")
 
 
