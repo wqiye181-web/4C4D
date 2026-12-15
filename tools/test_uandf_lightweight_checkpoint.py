@@ -63,7 +63,9 @@ def _build_model(device, count=17, use_uandf=True):
             model._uandf_visibility_support.copy_(
                 0.2 + rows[:, None] * 0.01
             )
-            model._uandf_initialized.copy_((torch.arange(count, device=device) % 3) == 0)
+            model._uandf_initialized.copy_(
+                ((torch.arange(count, device=device) % 3) == 0)[:, None]
+            )
     return model
 
 
