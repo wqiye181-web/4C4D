@@ -63,8 +63,6 @@ def capture_inference_checkpoint(gaussians):
         transient_indices = range(7, 12)
     for index in transient_indices:
         model_args[index] = None
-    if len(model_args) > 21:
-        model_args[21] = None
     return tuple(model_args)
 
 
@@ -141,13 +139,30 @@ def write_coefficient_diagnostics(gaussians, iteration, path):
                 coefficient._encode_motion(motion)
             )
             inputs = torch.cat((op, pos, sca, encoded), 1)
-            base = coefficient.net(inputs)
+            def diagnostic_tau(input_values, normalized_motion):
+                if hasattr(coefficient, "net"):
+                    return coefficient.net(input_values)
+                static_inputs = input_values[:, :8]
+                motion_output, base_output = coefficient._forward_mlp(
+                    static_inputs,
+                    input_values,
+                    normalized_motion,
+                )
+                if coefficient.uandf_residual_motion_head:
+                    return torch.sigmoid(base_output + motion_output)
+                return motion_output
+
+            base = diagnostic_tau(inputs, encoded)
             sensitivity = {}
             motion_dim = encoded.shape[1]
             for offset in range(motion_dim):
                 perturbed = inputs.clone()
                 perturbed[:, -motion_dim + offset] += 1.0
-                delta = (coefficient.net(perturbed) - base).abs().mean()
+                perturbed_motion = encoded.clone()
+                perturbed_motion[:, offset] += 1.0
+                delta = (
+                    diagnostic_tau(perturbed, perturbed_motion) - base
+                ).abs().mean()
                 sensitivity[str(offset)] = float(delta)
 
             parameter_norms = {
@@ -208,6 +223,22 @@ def write_coefficient_diagnostics(gaussians, iteration, path):
                 "nonfinite_parameter_elements": nonfinite_parameter_elements,
                 "nonfinite_gradient_elements": nonfinite_gradient_elements,
             }
+            branch_stats = getattr(coefficient, "last_branch_stats", None)
+            if branch_stats:
+                branch_record = {}
+                for name, value in branch_stats.items():
+                    value = value.detach().float()
+                    if value.numel() == 0:
+                        continue
+                    branch_record[name] = {
+                        "mean": float(value.mean()),
+                        "std": float(value.std(unbiased=False)),
+                        "abs_mean": float(value.abs().mean()),
+                        "p10": float(torch.quantile(value, 0.1)),
+                        "p50": float(torch.quantile(value, 0.5)),
+                        "p90": float(torch.quantile(value, 0.9)),
+                    }
+                record["uandf_branches"] = branch_record
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a") as stream:
             stream.write(json.dumps(record) + "\n")
