@@ -859,8 +859,8 @@ class GaussianModel:
             ]
 
         temporal = self.get_marginal_t(
-            viewpoint_camera.timestamp
-        )[active_indices]
+            viewpoint_camera.timestamp, mask=active_indices
+        )
         opacity = self.get_opacity[active_indices]
         alpha = opacity * temporal
         visible_votes = torch.zeros(
