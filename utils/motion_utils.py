@@ -16,7 +16,7 @@ def voxel_knn_indices(
     k=8,
     resolution=64,
     window=32,
-    query_chunk=8192,
+    query_chunk=32768,
     profiler=None,
 ):
     """Approximate KNN over a sorted voxel grid.
@@ -464,7 +464,7 @@ def rigid_motion_descriptors(
     k=8,
     resolution=64,
     window=32,
-    query_chunk=8192,
+    query_chunk=32768,
     knn_mode="legacy_window",
     knn_resolution=256,
     knn_radius=1,

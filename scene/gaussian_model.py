@@ -378,7 +378,7 @@ class GaussianModel:
                 k=getattr(self.coefficient, "rkd_knn_k", 8),
                 resolution=getattr(self.coefficient, "voxel_resolution", 64),
                 window=getattr(self.coefficient, "rkd_knn_window", 32),
-                query_chunk=getattr(self.coefficient, "rkd_query_chunk", 8192),
+                query_chunk=getattr(self.coefficient, "rkd_query_chunk", 32768),
                 knn_mode=getattr(
                     self.coefficient, "rkd_knn_mode", "legacy_window"
                 ),

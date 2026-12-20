@@ -23,7 +23,7 @@ use_rkd: True
 use_uandf: True
 rkd_knn_k: 8
 rkd_knn_window: 32
-rkd_query_chunk: 8192
+rkd_query_chunk: 32768
 rkd_regularization: 0.0001
 uandf_warmup_from: 500
 uandf_warmup_iters: 1500
