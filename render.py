@@ -227,7 +227,7 @@ if __name__ == "__main__":
     parser.add_argument("--use_uandf", action="store_true", default=False)
     parser.add_argument("--rkd_knn_k", type=int, default=8)
     parser.add_argument("--rkd_knn_window", type=int, default=32)
-    parser.add_argument("--rkd_query_chunk", type=int, default=8192)
+    parser.add_argument("--rkd_query_chunk", type=int, default=32768)
     parser.add_argument(
         "--rkd_knn_mode",
         choices=("legacy_window", "robust_cells"),
