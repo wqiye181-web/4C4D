@@ -408,6 +408,44 @@ def _safe_sqrt(value, eps=1e-6):
     return torch.sqrt(value.clamp_min(0) + eps * eps) - eps
 
 
+def _condition_number_with_fallback(hessian, fallback_threshold=1e6):
+    """Compute 2-norm condition numbers for small SPD matrices.
+
+    The local rigid-motion Hessian is symmetric positive semidefinite plus a
+    positive diagonal regularizer.  Its singular values therefore equal its
+    eigenvalues, so batched eigvalsh avoids the generic SVD path used by
+    torch.linalg.cond.  Ill-conditioned or non-finite rows fall back to the
+    original cond implementation so the numerical-safety classification is
+    unchanged.
+    """
+    with torch.no_grad():
+        eigenvalues = torch.linalg.eigvalsh(hessian)
+        finite_eigenvalues = torch.isfinite(eigenvalues).all(dim=-1)
+        min_eigenvalue = eigenvalues[:, 0]
+        max_eigenvalue = eigenvalues[:, -1]
+        positive_minimum = torch.isfinite(min_eigenvalue) & (min_eigenvalue > 0)
+        safe_minimum = torch.where(
+            positive_minimum,
+            min_eigenvalue,
+            torch.ones_like(min_eigenvalue),
+        )
+        condition = max_eigenvalue / safe_minimum
+        valid = (
+            finite_eigenvalues
+            & positive_minimum
+            & torch.isfinite(condition)
+        )
+        condition = torch.where(
+            valid,
+            condition,
+            torch.full_like(condition, float("inf")),
+        )
+        fallback = (~valid) | (condition > fallback_threshold)
+        if bool(fallback.any()):
+            condition[fallback] = torch.linalg.cond(hessian[fallback])
+    return condition
+
+
 def stable_ema_velocity_statistics(
     previous_mean,
     previous_variance,
@@ -587,7 +625,7 @@ def rigid_motion_descriptors(
             ).all(dim=-1)
             finite_rhs = torch.isfinite(rhs).all(dim=-1)
             with torch.no_grad():
-                condition = torch.linalg.cond(hessian)
+                condition = _condition_number_with_fallback(hessian)
             degenerate = (
                 ~finite_hessian
                 | ~finite_rhs
