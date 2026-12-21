@@ -80,7 +80,7 @@ def write_points_ply(path, source_ply, num_points, seed=42):
         try:
             vertices = PlyData.read(str(source_ply))["vertex"].data
             points = np.stack([vertices["x"], vertices["y"], vertices["z"]], axis=1)
-            if all(key in vertices for key in ("red", "green", "blue")):
+            if all(key in vertices.dtype.names for key in ("red", "green", "blue")):
                 colors = np.stack(
                     [vertices["red"], vertices["green"], vertices["blue"]], axis=1
                 )
