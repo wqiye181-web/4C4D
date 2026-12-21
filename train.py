@@ -841,6 +841,12 @@ if __name__ == "__main__":
     parser.add_argument('--redundant_ratio', default=0.0, type=float)
     parser.add_argument('--res', default=1, type=int)
     parser.add_argument('--downsample_method', default='random', type=str, choices=['fps', 'random'])
+    parser.add_argument(
+        "--use_exact_intrinsics",
+        action="store_true",
+        default=False,
+        help="Use COLMAP principal point and focal lengths in the renderer projection.",
+    )
     
     parser.add_argument('--test_per_iter', default=1500, type=int)
     

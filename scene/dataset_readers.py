@@ -88,7 +88,8 @@ def getNerfppNorm(cam_info):
     return {"translate": translate, "radius": radius}
 
 
-def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, max_workers=8):
+def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder,
+                      max_workers=8, use_exact_intrinsics=False):
     
     def process_single_camera(key):
         extr = cam_extrinsics[key]
@@ -100,15 +101,22 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, max_workers
         R = np.transpose(qvec2rotmat(extr.qvec))
         T = np.array(extr.tvec)
 
+        fl_x = fl_y = cx = cy = -1.0
         if intr.model == "SIMPLE_PINHOLE":
             focal_length_x = intr.params[0]
             FovY = focal2fov(focal_length_x, height)
             FovX = focal2fov(focal_length_x, width)
+            if use_exact_intrinsics:
+                fl_x = fl_y = focal_length_x
+                cx, cy = intr.params[1], intr.params[2]
         elif intr.model == "PINHOLE":
             focal_length_x = intr.params[0]
             focal_length_y = intr.params[1]
             FovY = focal2fov(focal_length_y, height)
             FovX = focal2fov(focal_length_x, width)
+            if use_exact_intrinsics:
+                fl_x, fl_y = focal_length_x, focal_length_y
+                cx, cy = intr.params[2], intr.params[3]
         else:
             raise ValueError(
                 f"Colmap camera model not handled: {intr.model}. "
@@ -124,7 +132,8 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, max_workers
             uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, 
             image=image, depth=None,
             image_path=image_path, image_name=image_name, 
-            width=width, height=height
+            width=width, height=height,
+            fl_x=fl_x, fl_y=fl_y, cx=cx, cy=cy
         )
         return cam_info
 
@@ -255,7 +264,7 @@ def process_camera_info(cam_infos_unsorted, path, reading_dir, max_workers=8):
 def readColmapSceneInfo(path, images, eval, num_pts_ratio=1.0, 
                         training_cam=['cam10', 'cam01', 'cam20', 'cam13'], testing_cam=None,
                         num_pts=100_000, time_duration=None,
-                        downsample_method='random'):
+                        downsample_method='random', use_exact_intrinsics=False):
     try:
         cameras_extrinsic_file = os.path.join(path, "sparse/0", "images.bin")
         cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.bin")
@@ -268,7 +277,12 @@ def readColmapSceneInfo(path, images, eval, num_pts_ratio=1.0,
         cam_intrinsics = read_intrinsics_text(cameras_intrinsic_file)
 
     reading_dir = "images" if images == None else images
-    cam_infos_unsorted = readColmapCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir))
+    cam_infos_unsorted = readColmapCameras(
+        cam_extrinsics=cam_extrinsics,
+        cam_intrinsics=cam_intrinsics,
+        images_folder=os.path.join(path, reading_dir),
+        use_exact_intrinsics=use_exact_intrinsics,
+    )
     cam_infos_unsorted = process_camera_info(cam_infos_unsorted, path, reading_dir)
     
     cam_infos = sorted(cam_infos_unsorted.copy(), key = lambda x : x.image_name)

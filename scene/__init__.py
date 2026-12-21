@@ -51,7 +51,8 @@ class Scene:
         if os.path.exists(os.path.join(args.source_path, "sparse")):
             scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval, num_pts_ratio=num_pts_ratio, 
                                                           training_cam=training_view, testing_cam=testing_view, num_pts=num_pts, time_duration=time_duration,
-                                                          downsample_method=downsample_method)
+                                                          downsample_method=downsample_method,
+                                                          use_exact_intrinsics=getattr(args, "use_exact_intrinsics", False))
             print(f"Found sparse folder in {args.source_path}, assuming Colmap data set!")
         elif os.path.exists(os.path.join(args.source_path, "transforms_train.json")):
             print(f"Found transforms_train.json file in {args.source_path}, assuming Blender data set!")
