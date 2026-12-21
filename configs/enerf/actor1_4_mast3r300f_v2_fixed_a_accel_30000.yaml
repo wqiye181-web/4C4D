@@ -1,6 +1,7 @@
 gaussian_dim: 4
 seed: 42
 mp_sharing_strategy: file_system
+num_workers: 0
 time_duration: [0.0, 10.0]
 num_pts: 473964
 initial_num_pts: 473964
