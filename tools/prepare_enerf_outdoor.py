@@ -7,6 +7,7 @@ It intentionally does not run SfM or introduce an external depth/flow model.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -154,6 +155,7 @@ def main():
         default="jpg",
         help="Lossless PNG or high-quality JPEG output.",
     )
+    parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
 
     source = Path(args.source)
@@ -207,6 +209,7 @@ def main():
 
     calibration = {}
     image_entries = []
+    conversion_tasks = []
     for name in names:
         cam = f"cam{int(name):02d}"
         intrinsic = intri.getNode(f"K_{name}").mat()
@@ -232,18 +235,9 @@ def main():
             frame_id = frame_id_of(frame_path)
             output_name = f"{cam}_{frame_id:04d}.{args.output_format}"
             output_path = images_out / output_name
-            if not output_path.is_file():
-                image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
-                if image is None:
-                    raise RuntimeError(f"Cannot read {frame_path}")
-                undistorted = cv2.undistort(image, intrinsic, distortion, None, intrinsic)
-                write_args = (
-                    [cv2.IMWRITE_JPEG_QUALITY, int(args.jpeg_quality)]
-                    if args.output_format == "jpg"
-                    else []
-                )
-                if not cv2.imwrite(str(output_path), undistorted, write_args):
-                    raise RuntimeError(f"Failed to write {output_name}")
+            conversion_tasks.append(
+                (frame_path, output_path, intrinsic.copy(), distortion.copy())
+            )
             image_entries.append((cam, frame_id, output_name))
 
         if frame_id_of(selected[0]) != 0 and cam in train_cameras:
@@ -253,6 +247,29 @@ def main():
 
     if not image_entries:
         raise RuntimeError("No images were converted")
+
+    cv2.setNumThreads(1)
+
+    def convert_one(task):
+        frame_path, output_path, intrinsic_matrix, distortion_vector = task
+        if output_path.is_file():
+            return
+        image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"Cannot read {frame_path}")
+        undistorted = cv2.undistort(
+            image, intrinsic_matrix, distortion_vector, None, intrinsic_matrix
+        )
+        write_args = (
+            [cv2.IMWRITE_JPEG_QUALITY, int(args.jpeg_quality)]
+            if args.output_format == "jpg"
+            else []
+        )
+        if not cv2.imwrite(str(output_path), undistorted, write_args):
+            raise RuntimeError(f"Failed to write {output_path.name}")
+
+    with ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as executor:
+        list(executor.map(convert_one, conversion_tasks))
 
     fx, fy, cx, cy = (
         float(intrinsic[0, 0]),
@@ -296,6 +313,7 @@ def main():
         "image_format": args.output_format,
         "flat_image_names": bool(args.flat_image_names),
         "metadata_dir": str(metadata_root),
+        "workers": int(args.workers),
         "camera_ids": names,
         "train_cameras": sorted(train_cameras),
         "test_cameras": test_cameras,
