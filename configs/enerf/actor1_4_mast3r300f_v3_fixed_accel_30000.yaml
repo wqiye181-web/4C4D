@@ -21,8 +21,8 @@ motion_voxel_resolution: 64
 decay_smooth_dt: 0.0333333333
 decay_smooth_alpha: 5.0
 
-use_rkd: True
-use_uandf: False
+use_rkd: False
+use_uandf: True
 rkd_knn_k: 8
 rkd_knn_window: 32
 rkd_query_chunk: 8192
@@ -59,8 +59,8 @@ uandf_confidence_mode: legacy
 
 ModelParams:
   sh_degree: 3
-  source_path: "/data/wqy/4C4D/data/ENeRF/Actor1_4_1000f_official_undistorted_mast3r"
-  model_path: "/data/wqy/4C4D_tau_controlled_results/Actor1_4_MASt3R_1000f_20261221/v2_fixed_a_alpha5_30000_gpu2"
+  source_path: "/data/wqy/4C4D/data/ENeRF/Actor1_4_300f_official_undistorted_mast3r"
+  model_path: "/data/wqy/4C4D_tau_controlled_results/Actor1_4_MASt3R_300f_20261221/v3_fixed_accel_alpha5_30000_gpu5"
   images: "images"
   resolution: 1
   white_background: False
