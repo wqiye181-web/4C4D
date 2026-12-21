@@ -103,65 +103,92 @@ def write_coefficient_diagnostics(gaussians, iteration, path):
             )
             active_opacity = gaussians.get_opacity[indices]
             active_scales = gaussians.get_scaling_xyzt[indices]
-            motion_gate = coefficient.motion_gate(iteration)
-            tau = coefficient(
-                active_opacity, current_xyz, active_scales, motion, motion_gate
-            )
-            next_xyz = current_xyz + velocity * coefficient.smooth_dt
-            next_motion = motion.clone()
-            next_motion[:, 0] += coefficient.smooth_dt / (
-                gaussians.time_duration[1] - gaussians.time_duration[0] + 1e-6
-            )
-            tau_next = coefficient(
-                active_opacity, next_xyz, active_scales, next_motion, motion_gate
-            )
-            nonrigid = (
-                motion[:, 3:4]
-                if getattr(coefficient, "use_rkd", False)
-                else motion[:, 2:3]
-            )
-            smooth = {}
-            for alpha in (3.0, 5.0, 10.0):
-                gate = torch.exp(-alpha * nonrigid)
-                smooth[str(alpha)] = {
-                    "mean_gate": float(gate.mean()),
-                    "p50_gate": float(torch.quantile(gate, 0.5)),
-                    "loss": float((gate * torch.abs(tau - tau_next)).mean()),
-                }
-
-            # Direct feature sensitivity in the network's normalized feature space.
+            motion_aware = bool(getattr(coefficient, "motion_aware", False))
             op = active_opacity.mul(2).sub(1)
-            pos = coefficient._normalize_feature(current_xyz)
-            sca = coefficient._normalize_feature(
-                torch.log(active_scales + 1e-6)
-            )
-            encoded = coefficient._normalize_feature(
-                coefficient._encode_motion(motion)
-            )
-            inputs = torch.cat((op, pos, sca, encoded), 1)
-            def diagnostic_tau(input_values, normalized_motion):
-                if hasattr(coefficient, "net"):
-                    return coefficient.net(input_values)
-                static_inputs = input_values[:, :8]
-                motion_output, base_output = coefficient._forward_mlp(
-                    static_inputs,
-                    input_values,
-                    normalized_motion,
+            if motion_aware:
+                motion_gate = coefficient.motion_gate(iteration)
+                tau = coefficient(
+                    active_opacity, current_xyz, active_scales, motion, motion_gate
                 )
-                if coefficient.uandf_residual_motion_head:
-                    return torch.sigmoid(base_output + motion_output)
-                return motion_output
+                next_xyz = current_xyz + velocity * coefficient.smooth_dt
+                next_motion = motion.clone()
+                next_motion[:, 0] += coefficient.smooth_dt / (
+                    gaussians.time_duration[1] - gaussians.time_duration[0] + 1e-6
+                )
+                tau_next = coefficient(
+                    active_opacity, next_xyz, active_scales, next_motion, motion_gate
+                )
+                nonrigid = (
+                    motion[:, 3:4]
+                    if getattr(coefficient, "use_rkd", False)
+                    else motion[:, 2:3]
+                )
+                smooth = {}
+                for alpha in (3.0, 5.0, 10.0):
+                    gate = torch.exp(-alpha * nonrigid)
+                    smooth[str(alpha)] = {
+                        "mean_gate": float(gate.mean()),
+                        "p50_gate": float(torch.quantile(gate, 0.5)),
+                        "loss": float((gate * torch.abs(tau - tau_next)).mean()),
+                    }
 
-            base = diagnostic_tau(inputs, encoded)
+                pos = coefficient._normalize_feature(current_xyz)
+                sca = coefficient._normalize_feature(
+                    torch.log(active_scales + 1e-6)
+                )
+                encoded = coefficient._normalize_feature(
+                    coefficient._encode_motion(motion)
+                )
+                inputs = torch.cat((op, pos, sca, encoded), 1)
+
+                def diagnostic_tau(input_values, normalized_motion):
+                    if hasattr(coefficient, "net"):
+                        return coefficient.net(input_values)
+                    static_inputs = input_values[:, :8]
+                    motion_output, base_output = coefficient._forward_mlp(
+                        static_inputs,
+                        input_values,
+                        normalized_motion,
+                    )
+                    if coefficient.uandf_residual_motion_head:
+                        return torch.sigmoid(base_output + motion_output)
+                    return motion_output
+
+                base = diagnostic_tau(inputs, encoded)
+                sensitivity_dim = encoded.shape[1]
+                sensitivity_base = base
+            else:
+                # Original 4C4D Coefficient: time-independent static NDF over
+                # normalized [opacity, xyz/t, scales_xyz/t].
+                static_positions = gaussians.get_xyzt[indices]
+                tau = coefficient(active_opacity, static_positions, active_scales)
+                tau_next = tau
+                nonrigid = torch.zeros((len(indices), 1), device=tau.device)
+                smooth = {}
+                pos = (static_positions - static_positions.mean(0, keepdim=True))
+                pos = pos / (static_positions.std(0, keepdim=True, unbiased=False) + 1e-6)
+                sca = torch.log(active_scales + 1e-6)
+                sca = sca - sca.mean(0, keepdim=True)
+                sca = sca / (sca.std(0, keepdim=True, unbiased=False) + 1e-6)
+                inputs = torch.cat((op, pos, sca), 1)
+
+                def diagnostic_tau(input_values, normalized_motion):
+                    return coefficient.net(input_values)
+
+                sensitivity_dim = inputs.shape[1]
+                sensitivity_base = diagnostic_tau(inputs, None)
+
             sensitivity = {}
-            motion_dim = encoded.shape[1]
-            for offset in range(motion_dim):
+            for offset in range(sensitivity_dim):
                 perturbed = inputs.clone()
-                perturbed[:, -motion_dim + offset] += 1.0
-                perturbed_motion = encoded.clone()
-                perturbed_motion[:, offset] += 1.0
+                perturbed[:, offset] += 1.0
+                perturbed_motion = None
+                if motion_aware:
+                    perturbed_motion = encoded.clone()
+                    perturbed_motion[:, offset] += 1.0
                 delta = (
-                    diagnostic_tau(perturbed, perturbed_motion) - base
+                    diagnostic_tau(perturbed, perturbed_motion)
+                    - sensitivity_base
                 ).abs().mean()
                 sensitivity[str(offset)] = float(delta)
 
