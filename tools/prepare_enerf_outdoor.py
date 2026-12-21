@@ -138,13 +138,32 @@ def main():
     parser.add_argument("--background-ply", default=None)
     parser.add_argument("--num-points", type=int, default=300000)
     parser.add_argument("--jpeg-quality", type=int, default=100)
+    parser.add_argument(
+        "--metadata-dir",
+        default=None,
+        help="Directory containing intri.yml/extri.yml; defaults to --source.",
+    )
+    parser.add_argument(
+        "--flat-image-names",
+        action="store_true",
+        help="Read flat images/camXX_YYYY.jpg files instead of images/XX/*.jpg.",
+    )
+    parser.add_argument(
+        "--output-format",
+        choices=("jpg", "png"),
+        default="jpg",
+        help="Lossless PNG or high-quality JPEG output.",
+    )
     args = parser.parse_args()
 
     source = Path(args.source)
     output = Path(args.output)
     image_source = source / "images"
-    if not (source / "intri.yml").is_file() or not (source / "extri.yml").is_file():
-        raise FileNotFoundError("intri.yml/extri.yml are required in the scene root")
+    metadata_root = Path(args.metadata_dir) if args.metadata_dir else source
+    if not (metadata_root / "intri.yml").is_file() or not (metadata_root / "extri.yml").is_file():
+        raise FileNotFoundError(
+            "intri.yml/extri.yml are required in --metadata-dir or the scene root"
+        )
     if not image_source.is_dir():
         raise FileNotFoundError(f"Missing image directory: {image_source}")
 
@@ -154,11 +173,21 @@ def main():
     frame_start, frame_stop = map(int, frame_parts)
     train_cameras = {f"cam{int(item):02d}" for item in args.train_cameras.split(",") if item.strip()}
 
-    intri = read_calibration(source / "intri.yml")
-    extri = read_calibration(source / "extri.yml")
+    intri = read_calibration(metadata_root / "intri.yml")
+    extri = read_calibration(metadata_root / "extri.yml")
     names = [str(name) for name in read_names(intri)]
     if len(names) != 18:
         raise ValueError(f"Expected 18 ENeRF cameras, got {len(names)}: {names}")
+
+    def camera_frame_paths(name):
+        if args.flat_image_names:
+            return sorted(image_source.glob(f"cam{name}_*.*"))
+        return sorted((image_source / name).glob("*.*"))
+
+    def frame_id_of(path):
+        if args.flat_image_names:
+            return int(path.stem.rsplit("_", 1)[-1])
+        return int(path.stem)
 
     images_out = output / "images"
     sparse_out = output / "sparse" / "0"
@@ -167,7 +196,7 @@ def main():
 
     first_image = None
     for name in names:
-        candidates = sorted((image_source / name).glob("*.*"))
+        candidates = camera_frame_paths(name)
         if not candidates:
             raise FileNotFoundError(f"No source images for camera {name}")
         first_image = cv2.imread(str(candidates[0]), cv2.IMREAD_COLOR)
@@ -195,28 +224,29 @@ def main():
             "camera_center": camera_center.tolist(),
         }
 
-        frame_paths = sorted((image_source / name).glob("*.*"))
-        selected = [p for p in frame_paths if frame_start <= int(p.stem) < frame_stop]
+        frame_paths = camera_frame_paths(name)
+        selected = [p for p in frame_paths if frame_start <= frame_id_of(p) < frame_stop]
         if not selected:
             raise FileNotFoundError(f"No selected frames for camera {name}")
         for frame_path in selected:
-            frame_id = int(frame_path.stem)
-            output_name = f"{cam}_{frame_id:04d}.jpg"
+            frame_id = frame_id_of(frame_path)
+            output_name = f"{cam}_{frame_id:04d}.{args.output_format}"
             output_path = images_out / output_name
             if not output_path.is_file():
                 image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
                 if image is None:
                     raise RuntimeError(f"Cannot read {frame_path}")
                 undistorted = cv2.undistort(image, intrinsic, distortion, None, intrinsic)
-                if not cv2.imwrite(
-                    str(output_path),
-                    undistorted,
-                    [cv2.IMWRITE_JPEG_QUALITY, int(args.jpeg_quality)],
-                ):
+                write_args = (
+                    [cv2.IMWRITE_JPEG_QUALITY, int(args.jpeg_quality)]
+                    if args.output_format == "jpg"
+                    else []
+                )
+                if not cv2.imwrite(str(output_path), undistorted, write_args):
                     raise RuntimeError(f"Failed to write {output_name}")
             image_entries.append((cam, frame_id, output_name))
 
-        if selected[0].stem != "0000" and cam in train_cameras:
+        if frame_id_of(selected[0]) != 0 and cam in train_cameras:
             # The COLMAP seed image is only metadata; all frames are added by
             # 4C4D's process_camera_info from the image directory.
             pass
@@ -263,6 +293,9 @@ def main():
         "frame_range": [frame_start, frame_stop],
         "num_frames_per_camera": frame_stop - frame_start,
         "total_images": len(image_entries),
+        "image_format": args.output_format,
+        "flat_image_names": bool(args.flat_image_names),
+        "metadata_dir": str(metadata_root),
         "camera_ids": names,
         "train_cameras": sorted(train_cameras),
         "test_cameras": test_cameras,

@@ -207,6 +207,12 @@ if __name__ == "__main__":
     parser.add_argument("--time_duration", nargs=2, type=float, default=[-0.5, 0.5])
     parser.add_argument('--num_pts', type=int, default=100_000)
     parser.add_argument('--num_pts_ratio', type=float, default=1.0)
+    parser.add_argument(
+        "--use_exact_intrinsics",
+        action="store_true",
+        default=False,
+        help="Use COLMAP principal point and focal lengths in the renderer projection.",
+    )
     parser.add_argument("--rot_4d", action="store_true")
     parser.add_argument("--force_sh_3d", action="store_true")
     parser.add_argument("--batch_size", type=int, default=1)

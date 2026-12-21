@@ -59,6 +59,12 @@ def main():
     parser.add_argument("--force_sh_3d", action="store_true", default=False)
     parser.add_argument("--num_pts", type=int, default=300000)
     parser.add_argument("--num_pts_ratio", type=float, default=1.0)
+    parser.add_argument(
+        "--use_exact_intrinsics",
+        action="store_true",
+        default=False,
+        help="Use COLMAP principal point and focal lengths in the renderer projection.",
+    )
     parser.add_argument("--max_images", type=int, default=-1)
     parser.add_argument("--start_image", type=int, default=0)
     parser.add_argument("--save_images", action="store_true")
