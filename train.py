@@ -816,6 +816,12 @@ if __name__ == "__main__":
     parser.add_argument("--force_sh_3d", action="store_true")
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_workers", type=int, default=12)
+    parser.add_argument(
+        "--mp_sharing_strategy",
+        choices=("file_descriptor", "file_system"),
+        default="file_descriptor",
+        help="PyTorch tensor IPC backend for DataLoader workers.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--exhaust_test", action="store_true")
     
@@ -919,6 +925,9 @@ if __name__ == "__main__":
             setattr(args, key, host[key])
     for k in cfg.keys():
         recursive_merge(k, cfg)
+
+    if args.num_workers > 0:
+        torch.multiprocessing.set_sharing_strategy(args.mp_sharing_strategy)
         
     if args.exhaust_test:
         args.test_iterations = args.test_iterations + [i for i in range(0, op.iterations, args.test_per_iter)]
