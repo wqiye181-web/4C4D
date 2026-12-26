@@ -26,7 +26,7 @@ ModelParams:
   num_extra_pts: 0
   loaded_pth: ""
   frame_ratio: 1
-  dataloader: False
+  dataloader: True
 
 PipelineParams:
   convert_SHs_python: False
