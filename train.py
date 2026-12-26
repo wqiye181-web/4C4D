@@ -104,7 +104,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         print("\nUsing DataLoader for training dataset")
     else:
         print("\nNot using DataLoader for training dataset")
-    num_workers = 12 if dataset.dataloader else 0
+    num_workers = args.num_workers if dataset.dataloader else 0
     training_dataloader = DataLoader(
         training_dataset,
         batch_size=batch_size,
@@ -410,6 +410,12 @@ if __name__ == "__main__":
     parser.add_argument("--rot_4d", action="store_true")
     parser.add_argument("--force_sh_3d", action="store_true")
     parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument(
+        "--num_workers",
+        type=int,
+        default=12,
+        help="DataLoader worker processes; use 0 for main-process pinned loading.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--exhaust_test", action="store_true")
     

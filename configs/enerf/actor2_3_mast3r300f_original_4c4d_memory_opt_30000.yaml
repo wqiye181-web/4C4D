@@ -6,6 +6,7 @@ num_pts_ratio: 1.0
 rot_4d: True
 force_sh_3d: False
 batch_size: 4
+num_workers: 0
 exhaust_test: False
 training_view: "4,7,10,17"
 testing_view: ""
