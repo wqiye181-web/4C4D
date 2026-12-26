@@ -85,7 +85,7 @@ class Camera:
     def cuda(self):
         cuda_copy = deepcopy(self)
         for k, v in cuda_copy.__dict__.items():
-            if isinstance(v, torch.Tensor):
+            if isinstance(v, torch.Tensor) and k not in {"image", "gt_alpha_mask", "depth"}:
                 cuda_copy.__dict__[k] = v.to(cuda_copy.data_device)
         return cuda_copy
     

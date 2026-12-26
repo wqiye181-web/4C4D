@@ -423,5 +423,4 @@ class GaussianExtractor(object):
                 json.dump(stats, f, indent=2)
         elif stage == "validation" and len(metrics.get('psnr', [])) == 0:
             print("\nWarning: No valid images for validation metrics!")
-        
-        
+        torch.cuda.empty_cache()

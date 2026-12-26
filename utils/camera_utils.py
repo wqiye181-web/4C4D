@@ -51,6 +51,10 @@ def loadCam(args, id, cam_info, resolution_scale):
 
         if resized_image_rgb.shape[0] == 4:
             loaded_mask = resized_image_rgb[3:4, ...]
+        if torch.cuda.is_available():
+            gt_image = gt_image.pin_memory()
+            if loaded_mask is not None:
+                loaded_mask = loaded_mask.pin_memory()
     else:
         gt_image = cam_info.image
     

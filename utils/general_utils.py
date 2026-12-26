@@ -14,7 +14,6 @@ import sys
 from datetime import datetime
 import numpy as np
 import random
-from pointops2.functions.pointops import furthestsampling, knnquery
 
 def inverse_sigmoid(x):
     return torch.log(x/(1-x))
@@ -168,6 +167,8 @@ def safe_state(silent):
     torch.cuda.set_device(torch.device("cuda:0"))
     
 def knn(x, src, k, transpose=False):
+    from pointops2.functions.pointops import knnquery
+
     if transpose:
         x = x.transpose(1, 2).contiguous()
         src = src.transpose(1, 2).contiguous()
@@ -184,6 +185,8 @@ def knn(x, src, k, transpose=False):
     return idx.long(), dists.view(b, n, k)
     
 def fps(x, k):
+    from pointops2.functions.pointops import furthestsampling
+
     b, n, _ = x.shape
     x = x.view(-1, 3).contiguous()
     offset = torch.full((b,), n, dtype=torch.long, device=x.device)
